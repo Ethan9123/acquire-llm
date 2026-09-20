@@ -1,0 +1,28 @@
+{
+  "name": "mergersandacquisitions",
+  "version": "1.0.0",
+  "description": "并购 Acquire 桌游 - 单机 vs AI + 局域网联机",
+  "main": "server/server.js",
+  "directories": {
+    "doc": "docs"
+  },
+  "scripts": {
+    "start": "node server/server.js",
+    "update-model-order": "node scripts/update-model-order.js",
+    "test": "node test_ai_game.js && node test_merge.js && node test_comprehensive.js && node test_dead_tile.js && node test_model_order.js",
+    "test:online": "node test_online.js",
+    "test:reconnect": "node test_reconnect_e2e.js",
+    "test:reconnect-fixes": "node test_reconnect_fixes.js"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "mysql2": "^3.23.2",
+    "ws": "^8.21.1"
+  },
+  "devDependencies": {
+    "jsdom": "^29.1.1"
+  }
+}
