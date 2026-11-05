@@ -14,6 +14,12 @@ var AI_NAMES = ['伯克希尔', '黑石', '高盛', '摩根大通', '桥水'];
 var CODE_CHARS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 var CODE_LEN = 4;
 
+// AI 难度档位（与 js/ai.js 的难度预设保持一致）
+var AI_DIFFICULTIES = ['easy', 'normal', 'hard'];
+function normalizeAIDifficulty(d) {
+  return AI_DIFFICULTIES.indexOf(d) >= 0 ? d : 'normal';
+}
+
 function genCode() {
   var s = '';
   for (var i = 0; i < CODE_LEN; i++) {
@@ -31,7 +37,7 @@ function Seat(seatIndex, name, isAI, sessionId) {
   this.online = !isAI; // AI 永远在线；人类默认在线，断线时改 false
 }
 
-function Room(code, hostSessionId, hostName, mode) {
+function Room(code, hostSessionId, hostName, mode, aiDifficulty) {
   this.code = code;
   this.hostSessionId = hostSessionId;
   this.seats = []; // Seat[]，按座位号顺序
@@ -40,6 +46,7 @@ function Room(code, hostSessionId, hostName, mode) {
   this.game = null; // NetEngine 实例
   this.started = false;
   this.mode = (mode === 'tycoon') ? 'tycoon' : 'classic'; // 游戏模式
+  this.aiDifficulty = normalizeAIDifficulty(aiDifficulty); // AI 难度（联机房主可调）
 }
 
 Room.prototype.findSeatBySession = function (sessionId) {
@@ -186,7 +193,8 @@ Room.prototype.lobbyView = function (forSessionId) {
     canStart: this.canStart(),
     maxSeats: MAX_SEATS,
     started: this.started,
-    mode: this.mode
+    mode: this.mode,
+    aiDifficulty: this.aiDifficulty
   };
 };
 
@@ -196,14 +204,14 @@ function RoomManager() {
   this.roomBySession = new Map(); // sessionId -> Room
 }
 
-RoomManager.prototype.createRoom = function (hostSessionId, hostName, mode) {
+RoomManager.prototype.createRoom = function (hostSessionId, hostName, mode, aiDifficulty) {
   // 若该 session 已在房间，先移除
   if (this.roomBySession.has(hostSessionId)) {
     this.leaveRoom(hostSessionId);
   }
   var code;
   do { code = genCode(); } while (this.roomsByCode.has(code));
-  var room = new Room(code, hostSessionId, hostName, mode);
+  var room = new Room(code, hostSessionId, hostName, mode, aiDifficulty);
   this.roomsByCode.set(code, room);
   this.roomBySession.set(hostSessionId, room);
   return room;
@@ -268,4 +276,10 @@ RoomManager.prototype.getRoomByCode = function (code) {
   return this.roomsByCode.get((code || '').toUpperCase()) || null;
 };
 
-module.exports = { Room: Room, Seat: Seat, RoomManager: RoomManager };
+module.exports = {
+  Room: Room,
+  Seat: Seat,
+  RoomManager: RoomManager,
+  AI_DIFFICULTIES: AI_DIFFICULTIES,
+  normalizeAIDifficulty: normalizeAIDifficulty
+};

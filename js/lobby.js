@@ -20,6 +20,11 @@
     return map[name] ? '<span class="emoji-ic">' + map[name] + '</span>' : '';
   }
 
+  // AI 难度档位（与服务端/引擎保持一致）
+  var AI_DIFFS = ['easy', 'normal', 'hard'];
+  var AI_DIFF_LABEL = { easy: '简单', normal: '普通', hard: '困难' };
+  function aiDiffLabel(d) { return AI_DIFF_LABEL[d] || AI_DIFF_LABEL.normal; }
+
   var Lobby = {
     name: '',
     code: '',
@@ -336,7 +341,9 @@
     var seatsHtml = '';
     lobby.seats.forEach(function (s) {
       var cls = 'seat-row' + (s.isYou ? ' you' : '') + (!s.online ? ' offline' : '');
-      var tag = s.isAI ? ic('robot') + ' AI' : (s.online ? ic('user') + ' 在线' : ic('user') + ' 离线');
+      var tag = s.isAI
+        ? ic('robot') + ' AI · ' + aiDiffLabel(lobby.aiDifficulty)
+        : (s.online ? ic('user') + ' 在线' : ic('user') + ' 离线');
       seatsHtml += '<div class="' + cls + '"><span class="seat-name">' + escapeHtml(s.name) + '</span>' +
                    '<span class="seat-tag">' + tag + (s.isYou ? ' （你）' : '') + '</span></div>';
     });
@@ -352,6 +359,24 @@
     } else {
       var modeLabel = mode === 'tycoon' ? '大亨模式' : '经典模式';
       modeHtml = '<p class="mode-desc">当前模式：<b>' + modeLabel + '</b></p>';
+    }
+
+    // AI 难度：房主可调，其他玩家只读；没有 AI 且非房主时不展示
+    var aiDiff = AI_DIFFS.indexOf(lobby.aiDifficulty) >= 0 ? lobby.aiDifficulty : 'normal';
+    var hasAI = lobby.seats.some(function (s) { return s.isAI; });
+    var diffHtml = '';
+    if (lobby.isHost && !lobby.started) {
+      if (hasAI) {
+        diffHtml = '<p class="modal-section-title">AI 难度</p><div class="mode-toggle" id="room-diff-toggle">';
+        for (var di = 0; di < AI_DIFFS.length; di++) {
+          var dv = AI_DIFFS[di];
+          diffHtml += '<button class="mode-btn' + (aiDiff === dv ? ' active' : '') + '" data-diff="' + dv + '">' +
+                      aiDiffLabel(dv) + '</button>';
+        }
+        diffHtml += '</div>';
+      }
+    } else if (hasAI) {
+      diffHtml = '<p class="mode-desc">AI 难度：<b>' + aiDiffLabel(aiDiff) + '</b></p>';
     }
 
     var actions = '';
@@ -376,7 +401,7 @@
     var html = '<h3>' + ic('crown') + '房间 ' + lobby.code + '</h3>' +
                '<p>把房间号 <b class="room-code">' + lobby.code + '</b> 分享给朋友，让他们加入。</p>' +
                '<div class="seats-list">' + seatsHtml + '</div>' +
-               modeHtml +
+               modeHtml + diffHtml +
                '<div class="btn-row-vertical lobby-actions">' + actions + '</div>';
     showModal(html);
 
@@ -387,6 +412,15 @@
         var btn = e.target.closest('[data-mode]');
         if (!btn) return;
         Net.send({ type: 'set_mode', mode: btn.getAttribute('data-mode') });
+      });
+    }
+    // 房主切换 AI 难度
+    var diffToggle = $('room-diff-toggle');
+    if (diffToggle) {
+      diffToggle.addEventListener('click', function (e) {
+        var btn = e.target.closest('[data-diff]');
+        if (!btn) return;
+        Net.send({ type: 'set_ai_difficulty', aiDifficulty: btn.getAttribute('data-diff') });
       });
     }
     var addAi = $('btn-add-ai');

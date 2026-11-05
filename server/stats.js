@@ -172,6 +172,7 @@ Stats.prototype.onGameEnd = function (room) {
         });
       }
       this.activeGames.splice(i, 1);
+      rec.playerCount = room.seats ? room.seats.length : 0;
       this.recentGames.unshift(rec);
       if (this.recentGames.length > 50) this.recentGames.length = 50;
 
@@ -181,9 +182,9 @@ Stats.prototype.onGameEnd = function (room) {
         ['totalPlaySeconds', rec.durationSec]
       );
       db.exec(
-        'INSERT INTO game_records (type, room_code, started_at, ended_at, duration_sec, human_count, mode, ranking) ' +
-        'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-        ['online', rec.code, rec.startedAt, rec.endedAt, rec.durationSec, rec.humanCount,
+        'INSERT INTO game_records (type, room_code, started_at, ended_at, duration_sec, player_count, human_count, mode, ranking) ' +
+        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        ['online', rec.code, rec.startedAt, rec.endedAt, rec.durationSec, rec.playerCount, rec.humanCount,
          room.mode || 'classic', rec.ranking ? JSON.stringify(rec.ranking) : null]
       );
       break;

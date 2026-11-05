@@ -24,7 +24,8 @@ function NetEngine(room, send, onGameOver) {
     return { name: s.name, isAI: s.isAI };
   });
   this.game = new E.Game(specs, { mode: room.mode || 'classic' });
-  this.ai = new AI({ hiddenHands: true });
+  // 联机 AI 同样使用信息屏蔽，难度由房主设置
+  this.ai = new AI({ hiddenHands: true, difficulty: room.aiDifficulty });
   this.aiTimer = null;
 }
 

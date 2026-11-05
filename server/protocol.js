@@ -8,11 +8,12 @@
 // 客户端 -> 服务端
 var C2S = {
   HELLO: 'hello',                 // {type, name} 建立会话身份
-  CREATE_ROOM: 'create_room',     // {type, mode?} 房主创建房间（mode: 'classic'|'tycoon'）
+  CREATE_ROOM: 'create_room',     // {type, mode?, aiDifficulty?} 房主创建房间（mode: 'classic'|'tycoon'；aiDifficulty: 'easy'|'normal'|'hard'）
   JOIN_ROOM: 'join_room',         // {type, code} 加入指定房间
   ADD_AI: 'add_ai',               // {type} 房主加 AI 占座
   REMOVE_AI: 'remove_ai',         // {type, seat} 房主移除某 AI 座位
   SET_MODE: 'set_mode',           // {type, mode} 房主设置游戏模式
+  SET_AI_DIFFICULTY: 'set_ai_difficulty', // {type, aiDifficulty} 房主设置 AI 难度
   START_GAME: 'start_game',       // {type} 房主开始游戏
   LEAVE_ROOM: 'leave_room',       // {type} 离开房间回大厅
   ACTION: 'action',               // {type, action:{type, ...}} 游戏操作

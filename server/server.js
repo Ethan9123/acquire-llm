@@ -19,7 +19,11 @@ var NetEngine = require('./netengine.js').NetEngine;
 var E = require('../js/engine.js');
 var ModelOrder = require('../scripts/update-model-order.js');
 var Stats = require('./stats.js').Stats;
-var Leaderboard = require('./leaderboard.js').Leaderboard;
+var LeaderboardModule = require('./leaderboard.js');
+var Leaderboard = LeaderboardModule.Leaderboard;
+var LB_BOARDS = LeaderboardModule.BOARDS;
+var LB_MAX_ENTRIES = LeaderboardModule.MAX_ENTRIES;
+var LB_MAX_SCORE = LeaderboardModule.MAX_SCORE;
 var logger = require('./logger.js').logger;
 
 var PORT = process.env.PORT || 8080;
@@ -261,58 +265,157 @@ function getClientIp(req) {
   return ra;
 }
 
-// ---------- 全服排行榜：获取榜单 ----------
-function serveLeaderboardGet(req, res) {
-  res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-  res.end(JSON.stringify({ ok: true, entries: leaderboard.top() }));
+// ---------- 全服排行榜：工具函数 ----------
+
+// 解析 URL query（仅用于排行榜接口的简单只读参数）
+function parseQuery(url) {
+  var q = {};
+  var idx = String(url || '').indexOf('?');
+  if (idx < 0) return q;
+  String(url).slice(idx + 1).split('&').forEach(function (pair) {
+    if (!pair) return;
+    var eq = pair.indexOf('=');
+    var k = eq < 0 ? pair : pair.slice(0, eq);
+    var v = eq < 0 ? '' : pair.slice(eq + 1);
+    try { k = decodeURIComponent(k); v = decodeURIComponent(v); } catch (e) { /* 保留原值 */ }
+    if (!(k in q)) q[k] = v;
+  });
+  return q;
 }
 
-// ---------- 全服排行榜：提交成绩 ----------
+function isValidBoardParams(mode, playerCount) {
+  var counts = LB_BOARDS[mode];
+  return !!counts && counts.indexOf(playerCount) >= 0;
+}
+
+// 单机成绩提交限频（内存，进程重启重置）：每 IP 每小时最多 20 次
+var LB_RATE_WINDOW_MS = 60 * 60 * 1000;
+var LB_RATE_MAX = 20;
+var lbRateBuckets = Object.create(null); // ip -> [timestamp...]
+
+function leaderboardRateLimited(ip) {
+  var now = Date.now();
+  var key = ip || 'unknown';
+  var arr = lbRateBuckets[key];
+  if (!arr) arr = lbRateBuckets[key] = [];
+  while (arr.length && now - arr[0] > LB_RATE_WINDOW_MS) arr.shift();
+  if (arr.length >= LB_RATE_MAX) return true;
+  arr.push(now);
+  return false;
+}
+
+function sendJson(res, status, obj) {
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+  res.end(JSON.stringify(obj));
+}
+
+// ---------- 全服排行榜：获取榜单 ----------
+// GET /api/leaderboard?mode=single&count=4   -> 指定分榜
+// GET /api/leaderboard                      -> 各分榜摘要
+function serveLeaderboardGet(req, res) {
+  var q = parseQuery(req.url);
+  if (!q.mode && q.count == null) {
+    return sendJson(res, 200, {
+      ok: true,
+      summary: leaderboard.summary(),
+      maxEntries: LB_MAX_ENTRIES
+    });
+  }
+  var mode = q.mode;
+  var count = parseInt(q.count, 10);
+  if (!isValidBoardParams(mode, count)) {
+    return sendJson(res, 400, { ok: false, message: '无效的榜单参数' });
+  }
+  sendJson(res, 200, {
+    ok: true,
+    mode: mode,
+    playerCount: count,
+    maxEntries: LB_MAX_ENTRIES,
+    entries: leaderboard.top(mode, count)
+  });
+}
+
+// ---------- 全服排行榜：提交成绩（仅单机；联机由服务端自动记录） ----------
 function serveLeaderboardSubmit(req, res) {
   readBody(req, function (err, body) {
     if (err) {
-      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ ok: false, message: '请求格式错误' }));
-      return;
+      return sendJson(res, 400, { ok: false, message: '请求格式错误' });
     }
     var payload = null;
     try { payload = JSON.parse(body); } catch (e) { payload = null; }
     if (!payload || typeof payload !== 'object') {
-      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ ok: false, message: '无效的 JSON' }));
-      return;
+      return sendJson(res, 400, { ok: false, message: '无效的 JSON' });
+    }
+    // 联机成绩只接受服务端权威记录，客户端自报一律拒绝
+    if (payload.mode !== 'single') {
+      return sendJson(res, 403, { ok: false, message: '联机成绩由服务端自动记录，请勿手动提交' });
+    }
+    var playerCount = parseInt(payload.playerCount, 10);
+    if (!isValidBoardParams('single', playerCount)) {
+      return sendJson(res, 400, { ok: false, message: '无效的对战人数（单机仅支持 3-6 人）' });
+    }
+    if (typeof payload.score !== 'number' || !isFinite(payload.score) ||
+        payload.score < 0 || payload.score > LB_MAX_SCORE) {
+      return sendJson(res, 400, { ok: false, message: '无效的分数' });
+    }
+    var ip = getClientIp(req) || 'unknown';
+    if (leaderboardRateLimited(ip)) {
+      res.setHeader('Retry-After', String(Math.ceil(LB_RATE_WINDOW_MS / 1000)));
+      return sendJson(res, 429, { ok: false, message: '提交过于频繁，请稍后再试' });
     }
     var result = leaderboard.submit({
       name: payload.name,
       score: payload.score,
-      mode: payload.mode,
-      playerCount: payload.playerCount,
-      isAI: !!payload.isAI
+      mode: 'single',
+      playerCount: playerCount,
+      ruleMode: payload.ruleMode
     });
-    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-    res.end(JSON.stringify(result));
+    sendJson(res, 200, result);
   });
 }
 
-// ---------- 全服排行榜：判断分数是否能上榜 ----------
+// ---------- 全服排行榜：判断分数能否入榜 ----------
 function serveLeaderboardQualify(req, res) {
   readBody(req, function (err, body) {
     if (err) {
-      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ ok: false, message: '请求格式错误' }));
-      return;
+      return sendJson(res, 400, { ok: false, message: '请求格式错误' });
     }
     var payload = null;
     try { payload = JSON.parse(body); } catch (e) { payload = null; }
-    if (!payload || typeof payload.score !== 'number') {
-      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ ok: false, message: '无效的分数' }));
-      return;
+    if (!payload || typeof payload !== 'object' || typeof payload.score !== 'number') {
+      return sendJson(res, 400, { ok: false, message: '无效的分数' });
     }
-    var qualifies = leaderboard.qualifies(payload.score);
-    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-    res.end(JSON.stringify({ ok: true, qualifies: qualifies }));
+    var playerCount = parseInt(payload.playerCount, 10);
+    if (!isValidBoardParams(payload.mode, playerCount)) {
+      return sendJson(res, 400, { ok: false, message: '无效的榜单参数' });
+    }
+    var result = leaderboard.qualifies(payload.score, payload.mode, playerCount);
+    sendJson(res, 200, { ok: true, qualifies: result.qualifies, rank: result.rank });
   });
+}
+
+// ---------- 联机对局结束：服务端权威写入排行榜 ----------
+// Game 实例只存在于服务端，排名与模式不可被客户端篡改。
+// 只记录真人座位；对局人数取实际座位数（含 AI），规则变体取房间设置。
+function recordOnlineLeaderboard(room) {
+  try {
+    var g = room.game && room.game.game;
+    if (!g || !g.ranking) return;
+    var playerCount = room.seats.length;
+    for (var i = 0; i < g.ranking.length; i++) {
+      var p = g.ranking[i];
+      if (!p || p.isAI || !(p.cash > 0)) continue;
+      leaderboard.submitServerEntry({
+        name: p.name,
+        score: p.cash,
+        mode: 'online',
+        playerCount: playerCount,
+        ruleMode: room.mode
+      });
+    }
+  } catch (e) {
+    logger.error('联机成绩写入排行榜失败: ' + e.message);
+  }
 }
 
 // ---------- 后台：HTML 页面（未登录显示登录表单，已登录显示监控面板） ----------
@@ -430,10 +533,12 @@ function handleMessage(sessionId, msg) {
 
   if (type === C2S.CREATE_ROOM) {
     var mode = (msg.mode === 'tycoon') ? 'tycoon' : 'classic';
-    var room = roomMgr.createRoom(sessionId, sess.name, mode);
+    var aiDifficulty = R.normalizeAIDifficulty(msg.aiDifficulty);
+    var room = roomMgr.createRoom(sessionId, sess.name, mode, aiDifficulty);
     sess.room = room;
     stats.onPlayerSeen(sess.name);
-    logger.info('房间创建 code=' + room.code + ' host=' + sess.name + '(sid=' + sessionId + ') mode=' + mode);
+    logger.info('房间创建 code=' + room.code + ' host=' + sess.name + '(sid=' + sessionId + ') mode=' + mode +
+      ' aiDifficulty=' + aiDifficulty);
     sendTo(sessionId, { type: S2C.ROOM_CREATED, code: room.code });
     sendTo(sessionId, { type: S2C.JOINED, code: room.code, seat: 0, isHost: true });
     broadcastLobby(room);
@@ -517,6 +622,14 @@ function handleMessage(sessionId, msg) {
     return;
   }
 
+  if (type === C2S.SET_AI_DIFFICULTY) {
+    if (!room.isHost(sessionId)) { sendTo(sessionId, { type: S2C.ERROR, message: '仅房主可设置 AI 难度' }); return; }
+    if (room.started) { sendTo(sessionId, { type: S2C.ERROR, message: '游戏已开始，无法修改 AI 难度' }); return; }
+    room.aiDifficulty = R.normalizeAIDifficulty(msg.aiDifficulty);
+    broadcastLobby(room);
+    return;
+  }
+
   if (type === C2S.LEAVE_ROOM) {
     var lr = roomMgr.leaveRoom(sessionId);
     sess.room = null;
@@ -533,7 +646,9 @@ function handleMessage(sessionId, msg) {
     room.gameStartedAt = Date.now();
     room.game = new NetEngine(room, sendTo, function (r) {
       r.gameOverAt = Date.now(); // 供房间回收判断保留窗口
-      stats.onGameEnd(r);
+      try { stats.onGameEnd(r); } catch (e) { logger.error('对局统计写入失败: ' + e.message); }
+      // 服务端权威写入排行榜（联机成绩不信客户端自报）
+      recordOnlineLeaderboard(r);
     });
     stats.onGameStart(room);
     logger.info('对局开始 code=' + room.code + ' players=' + room.seats.length + ' mode=' + room.mode);
@@ -612,6 +727,8 @@ wss.on('connection', function connection(ws) {
 // 重映射连锁下标，对局中途切换会导致名字/档位错乱），新开局页面从静态文件自然取新值。
 var ORDER_CHECK_INTERVAL_MS = 60 * 60 * 1000;
 var ORDER_STALE_MS = 20 * 60 * 60 * 1000;
+// 测试/离线环境可关闭厂商顺序自动刷新（避免联网抓取与改动本地素材）
+var SKIP_MODEL_REFRESH = process.env.SKIP_MODEL_REFRESH === '1';
 function modelOrderAgeMs() {
   var cur = ModelOrder.readCurrent();
   if (!cur || !cur.updatedAt) return Infinity;
@@ -626,6 +743,7 @@ function hasLiveGame() {
   return busy;
 }
 function refreshModelOrder(reason) {
+  if (SKIP_MODEL_REFRESH) return Promise.resolve(false);
   if (hasLiveGame()) {
     logger.info('存在进行中对局，暂缓模型顺序刷新(' + reason + ')');
     return Promise.resolve(false);
@@ -679,7 +797,7 @@ setInterval(function () {
 }, WS_PING_INTERVAL_MS);
 
 // 先初始化数据库（建表 + 恢复历史统计），再启动 HTTP 服务
-stats.init().then(function () {
+function startHttpServer() {
   server.listen(PORT, function () {
     logger.info('服务启动 端口=' + PORT + ' 后台=' + (isAdminEnabled() ? '启用' : '关闭'));
     if (modelOrderAgeMs() > ORDER_STALE_MS) refreshModelOrder('启动检查');
@@ -703,11 +821,20 @@ stats.init().then(function () {
       });
     } catch (e) {}
   });
-}).catch(function (err) {
-  logger.error('数据库初始化失败，服务无法启动: ' + err.message);
-  console.error('数据库初始化失败:', err.message);
-  process.exit(1);
-});
+}
+
+// SKIP_STATS=1：跳过 MySQL 初始化，统计降级为纯内存（联机/单机/排行榜本体不受影响）
+if (process.env.SKIP_STATS === '1') {
+  logger.info('SKIP_STATS=1：跳过数据库初始化，统计功能降级为内存');
+  startHttpServer();
+} else {
+  stats.init().then(startHttpServer).catch(function (err) {
+    logger.error('数据库初始化失败，服务无法启动: ' + err.message);
+    console.error('数据库初始化失败:', err.message);
+    console.error('如只需运行游戏，可设置 SKIP_STATS=1 跳过统计数据库。');
+    process.exit(1);
+  });
+}
 
 // 进程级异常兜底：防止未捕获的异常直接崩溃
 process.on('uncaughtException', function (err) {

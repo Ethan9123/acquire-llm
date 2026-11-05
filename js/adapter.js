@@ -23,7 +23,7 @@
 
   // ---------- LocalAdapter（单机）----------
   function LocalAdapter(spec) {
-    this.spec = spec; // {playerCount, mode}
+    this.spec = spec; // {playerCount, mode, aiDifficulty}
     this.game = null;
     this.ai = null;
     this.aiTimer = null;
@@ -37,7 +37,8 @@
     var names = ['你'];
     for (var i = 1; i < n; i++) names.push(AI_NAMES[i - 1] || ('AI ' + i));
     this.game = new E.Game(names, { mode: mode });
-    this.ai = new AI();
+    // 难度只影响 AI 决策策略，人类操作不受影响
+    this.ai = new AI({ difficulty: this.spec.aiDifficulty });
     this._emit();
     this._maybeAI();
   };

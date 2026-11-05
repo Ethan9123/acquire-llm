@@ -20,12 +20,44 @@
   var HAND_SIZE = E.HAND_SIZE;
   var MAX_BUY = E.MAX_BUY;
 
+  // 难度预设：控制启用哪些策略模块与随机性强度
+  // easy   —— 新手向：合并牌不做全流程模拟、不做对手威胁防御/关键牌保留/终局规避，
+  //           买股只挑最看好的一家，处置股票估值带大抖动，并有明显的随机出牌
+  // normal —— 完整策略（默认，与历史行为一致）
+  // hard   —— 完整策略 + 更深 2-ply 前瞻（更多候选、中期也启用）
+  var DIFFICULTY_PRESETS = {
+    easy: {
+      noise: 60, simulate: false, defense: false, conservation: false, endgameGuard: false,
+      lookahead: 0, endgameBuying: false, denial: false, naiveBuy: true,
+      randomTile: 0.18, buyMistake: 0.12, holderJitter: 900
+    },
+    normal: {
+      noise: 0, simulate: true, defense: true, conservation: true, endgameGuard: true,
+      lookahead: 1, endgameBuying: true, denial: true, naiveBuy: false,
+      randomTile: 0, buyMistake: 0, holderJitter: 0
+    },
+    hard: {
+      noise: 0, simulate: true, defense: true, conservation: true, endgameGuard: true,
+      lookahead: 2, endgameBuying: true, denial: true, naiveBuy: false,
+      randomTile: 0, buyMistake: 0, holderJitter: 0
+    }
+  };
+  var DIFFICULTY_LEVELS = ['easy', 'normal', 'hard'];
+
+  function normalizeDifficulty(d) {
+    return DIFFICULTY_LEVELS.indexOf(d) >= 0 ? d : 'normal';
+  }
+
   // opts: {hiddenHands: bool} 信息屏蔽模式（联机服务器 AI 用，禁止读取对手手牌）
+  //       {difficulty: 'easy'|'normal'|'hard'} AI 强弱（默认 normal）
   //       {noise: number} 受控随机性（0=完全确定；>0 时在近似等价的候选中随机挑选）
+  //                       显式传入时覆盖难度预设的 noise
   function AI(opts) {
     opts = opts || {};
     this.hiddenHands = !!opts.hiddenHands;
-    this.noise = typeof opts.noise === 'number' ? opts.noise : 0;
+    this.difficulty = normalizeDifficulty(opts.difficulty);
+    this.features = DIFFICULTY_PRESETS[this.difficulty];
+    this.noise = typeof opts.noise === 'number' ? opts.noise : this.features.noise;
   }
 
   // 受控随机性：noise>0 时给评分加均匀扰动，使近似等价局面下决策不唯一；
@@ -33,6 +65,12 @@
   AI.prototype._noisy = function (score) {
     if (this.noise <= 0) return score;
     return score + (Math.random() * 2 - 1) * this.noise;
+  };
+
+  // 按固定幅度抖动（用于美元量纲的估值，与 _noisy 的启发式分数量纲区分）
+  AI.prototype._jitter = function (value, amount) {
+    if (!(amount > 0)) return value;
+    return value + (Math.random() * 2 - 1) * amount;
   };
 
   // ---------- 工具函数 ----------
@@ -585,11 +623,16 @@
 
     // 预计算对手威胁：每个空位的"对手在此出牌能获得的最大收益"
     // 信息屏蔽模式下用位置概率估算，不读取对手手牌
-    var oppThreats = this.hiddenHands ? this._computeOpponentThreatsHidden(game, p.index)
-                                      : this._computeOpponentThreats(game, p.index);
+    // 简单难度不开启威胁预判（省算力，也给人类留下空间）
+    var oppThreats = {};
+    if (this.features.defense) {
+      oppThreats = this.hiddenHands ? this._computeOpponentThreatsHidden(game, p.index)
+                                    : this._computeOpponentThreats(game, p.index);
+    }
 
     // 手牌规划：识别"关键保留牌"（能触发高价值合并/扩张的唯一牌）
-    var conservationPenalty = this._handConservationPenalties(game, p, phase);
+    var conservationPenalty = this.features.conservation
+      ? this._handConservationPenalties(game, p, phase) : {};
 
     // 收集所有候选牌及其启发式分数
     var candidates = [];
@@ -599,8 +642,10 @@
       var res = game.analyzeTile(t);
       var score;
       if (res.type === 'merge') {
-        // 合并牌：用模拟评估（最关键改进）
-        score = this.scoreMergeBySimulation(game, p, t, res, phase);
+        // 合并牌：用模拟评估（最关键改进）；简单难度只看静态估算
+        score = this.features.simulate
+          ? this.scoreMergeBySimulation(game, p, t, res, phase)
+          : this._naiveMergeScore(game, p, res);
       } else {
         score = this.scoreTile(game, p, t, res, phase);
       }
@@ -613,7 +658,7 @@
       score += conservationPenalty[t] || 0;
 
       // 终局触发惩罚：此牌满足结束条件但我非领先 = 对手下回合宣布即输
-      score += this._endgameTriggerPenalty(game, p, t, res);
+      if (this.features.endgameGuard) score += this._endgameTriggerPenalty(game, p, t, res);
 
       // 受控随机性：noise>0 时扰动候选分数
       score = this._noisy(score);
@@ -622,6 +667,12 @@
       if (score > bestScore) { bestScore = score; best = t; }
     }
     if (!best) return { action: 'noPlay' };
+
+    // 简单难度：偶尔随手打一张（新手常见），给人类留出可乘之机
+    if (this.features.randomTile > 0 && Math.random() < this.features.randomTile) {
+      var pick = candidates[Math.floor(Math.random() * candidates.length)];
+      return { action: 'playTile', tile: pick.tile };
+    }
 
     // === 2-ply 前瞻（终局关键决策） ===
     // 条件：晚期 + 牌堆少 + 候选少 + 非合并牌（合并牌已用模拟评估）
@@ -636,10 +687,17 @@
 
   // 判断是否应使用 2-ply 前瞻
   AI.prototype._shouldUseTwoPly = function (game, phase, candidates) {
-    // 仅晚期 + 牌堆少时启用（性能控制）
-    if (phase !== 'late') return false;
-    if (game.tiles.length > 20) return false; // 牌堆仍多，不确定性大
-    if (candidates.length < 2 || candidates.length > 6) return false; // 候选过多性能差，过少无意义
+    if (this.features.lookahead <= 0) return false;   // 简单难度不做前瞻
+    // 常规：仅晚期 + 牌堆少时启用（性能控制）
+    var enabled = phase === 'late' && game.tiles.length <= 20;
+    // 困难难度：把前瞻窗口提前到中期，并放宽牌堆上限
+    if (!enabled && this.features.lookahead >= 2) {
+      if (phase === 'late') enabled = game.tiles.length <= 32;
+      else if (phase === 'mid') enabled = game.tiles.length <= 16;
+    }
+    if (!enabled) return false;
+    var maxCandidates = this.features.lookahead >= 2 ? 7 : 6;
+    if (candidates.length < 2 || candidates.length > maxCandidates) return false; // 候选过多性能差，过少无意义
     // 信息屏蔽模式下无法模拟对手响应（看不到对手手牌），退化为 1-ply
     if (this.hiddenHands) return false;
     return true;
@@ -701,9 +759,10 @@
   // 返回与启发式分数同量纲的净收益（美元增量÷40），无有效候选时返回 null
   AI.prototype._twoPlyLookahead = function (game, p, candidates, phase) {
     var baseline = this._evaluateState(game, p.index);
-    // 取启发式 top 3 候选（性能控制）
+    // 取启发式 top 候选（性能控制；困难难度多看一个）
     var sorted = candidates.slice().sort(function (a, b) { return b.score - a.score; });
-    var top = sorted.slice(0, Math.min(3, sorted.length));
+    var topN = this.features.lookahead >= 2 ? 4 : 3;
+    var top = sorted.slice(0, Math.min(topN, sorted.length));
 
     var bestTile = null, bestEval = -Infinity;
 
@@ -948,6 +1007,18 @@
       if (sa[i] !== sb[i]) return false;
     }
     return true;
+  };
+
+  // 简单难度的合并评分：不做全流程模拟，直接按"最大连锁当吞并方"的静态估算
+  // （新手往往只看眼前收益，忽略合并后的连锁排名与对手收益）
+  AI.prototype._naiveMergeScore = function (game, p, res) {
+    var acquirer = res.mergeChains[0];
+    var maxSize = -1;
+    for (var i = 0; i < res.mergeChains.length; i++) {
+      var c = res.mergeChains[i];
+      if (game.chainSize[c] > maxSize) { maxSize = game.chainSize[c]; acquirer = c; }
+    }
+    return this.estimateMergeOutcome(game, p, acquirer, res.mergeChains);
   };
 
   // 合并牌模拟评分：对每个候选吞并方，模拟合并并评估局面增量
@@ -1944,6 +2015,14 @@
     if (victimHolderCount === 1) holdCoef *= 1.3;
     var holdValue = total * victimPrice * holdCoef;
 
+    // 简单难度：三种策略估值加入抖动，偶尔做出次优处置
+    var holderNoise = this.features.holderJitter;
+    if (holderNoise > 0) {
+      tradeValue = this._jitter(tradeValue, holderNoise);
+      sellAllValue = this._jitter(sellAllValue, holderNoise);
+      holdValue = this._jitter(holdValue, holderNoise);
+    }
+
     // 决策：取价值最高的策略
     var bestValue = Math.max(tradeValue, sellAllValue, holdValue);
 
@@ -1990,9 +2069,14 @@
       if (this._shouldDeclareEnd(game, p)) return { action: 'declareEnd' };
     }
 
+    // 简单难度：偶发"忘记买股"，给新手留出追赶空间
+    if (this.features.buyMistake > 0 && Math.random() < this.features.buyMistake) {
+      return { action: 'buyStock', shares: new Array(CHAIN_COUNT).fill(0) };
+    }
+
     // 终局感知买入：对手下回合可能宣布结束时，启发式评分已失真，
     // 改为直接枚举买入组合并精确最大化"终局结算现金"（争夺奖金/抢库存）
-    if (this._endgameBuyingMode(game, p.index)) {
+    if (this.features.endgameBuying && this._endgameBuyingMode(game, p.index)) {
       return { action: 'buyStock', shares: this._bestBuysForEndgame(game, p) };
     }
 
@@ -2017,10 +2101,20 @@
 
     candidates.sort(function (a, b) { return b.score - a.score; });
 
+    var buys = new Array(CHAIN_COUNT).fill(0);
+
+    if (this.features.naiveBuy) {
+      // 简单难度：只买最看好的一家，最多 2 股（不做组合优化与大股东争夺计算）
+      if (candidates.length > 0) {
+        var top = candidates[0];
+        buys[top.c] = Math.min(2, top.maxBuy);
+      }
+      return { action: 'buyStock', shares: buys };
+    }
+
     // 组合优化：枚举 top 候选的组合
     var bestCombination = this._optimizeBuys(candidates, availableBudget, p, game);
 
-    var buys = new Array(CHAIN_COUNT).fill(0);
     if (bestCombination) {
       for (var i = 0; i < bestCombination.length; i++) {
         buys[bestCombination[i].c] += bestCombination[i].n;
@@ -2158,7 +2252,9 @@
       // === 股票拒绝（denial）策略 ===
       // 买入会减少银行库存，阻止对手达到大股东
       // 价值 = 被拒绝的奖金 × 对手达成的概率 × 我方排名权重
-      bonus += this._stockDenialValue(game, player, chainIdx, buyN, mh, myRank);
+      if (this.features.denial) {
+        bonus += this._stockDenialValue(game, player, chainIdx, buyN, mh, myRank);
+      }
     }
     return bonus;
   };
@@ -2710,6 +2806,9 @@
   };
 
   var AcquireAI = { AI: AI };
+  // 难度档位对外暴露，供 UI/服务端做入参校验
+  AI.DIFFICULTY_LEVELS = DIFFICULTY_LEVELS;
+  AI.normalizeDifficulty = normalizeDifficulty;
   global.AcquireAI = AcquireAI;
   if (typeof module !== 'undefined' && module.exports) module.exports = AcquireAI;
 })(typeof window !== 'undefined' ? window : globalThis);

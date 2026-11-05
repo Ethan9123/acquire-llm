@@ -36,6 +36,26 @@
     try { localStorage.setItem('acquire-auto-skip-buy', val ? '1' : '0'); } catch (e) {}
   }
 
+  // AI 难度：localStorage 记住上次选择，默认普通
+  var AI_LEVEL_KEY = 'acquire-ai-level';
+  var AI_LEVELS = ['easy', 'normal', 'hard'];
+  var AI_LEVEL_LABEL = { easy: '简单', normal: '普通', hard: '困难' };
+  var AI_LEVEL_DESC = {
+    easy: '简单：AI 只做基础判断，偶尔失误，适合新手熟悉规则',
+    normal: '普通：AI 使用完整策略，攻守均衡（默认）',
+    hard: '困难：AI 会做更深的前瞻推演，请谨慎出牌'
+  };
+  function readAILevel() {
+    try {
+      var v = localStorage.getItem(AI_LEVEL_KEY);
+      if (AI_LEVELS.indexOf(v) >= 0) return v;
+    } catch (e) {}
+    return 'normal';
+  }
+  function saveAILevel(level) {
+    try { localStorage.setItem(AI_LEVEL_KEY, level); } catch (e) {}
+  }
+
   // ---------- 图标库（内联 SVG） ----------
   var ICONS = {
     user: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>',
@@ -115,16 +135,19 @@
 
   // ---------- 启动 ----------
   // 单机模式：创建 LocalAdapter 驱动本地 Game + AI
-  App.start = function (playerCount, mode) {
+  App.start = function (playerCount, mode, aiLevel) {
+    aiLevel = AI_LEVELS.indexOf(aiLevel) >= 0 ? aiLevel : 'normal';
     App.yourSeat = 0;
+    App.aiLevel = aiLevel;
     App.buyQty = new Array(CHAIN_COUNT).fill(0);
     App.selectedTile = null;
     App.end41Shown = false;
     App.endGameShown = false;
     App.singleStartedAt = Date.now(); // 记录单局开始时间，用于上报时长
     App.singleReported = false;
+    saveAILevel(aiLevel);
     if (App.adapter) App.adapter.destroy();
-    App.adapter = new ADP.LocalAdapter({ playerCount: playerCount, mode: mode });
+    App.adapter = new ADP.LocalAdapter({ playerCount: playerCount, mode: mode, aiDifficulty: aiLevel });
     App.adapter.onState(App.setState);
     $('modal-overlay').classList.add('hidden');
     App.adapter.start();
@@ -962,6 +985,15 @@
   // 版本更新记录，按版本号倒序排列（最新在上）
   var CHANGELOG = [
     {
+      version: 'v1.5.0',
+      date: '2026-11-05',
+      items: [
+        { type: 'feature', text: '排行榜改为分榜：按单机/联机与对战人数（单机 3-6 人、联机 2-6 人）独立排名，每榜前 20 名' },
+        { type: 'improve', text: '联机成绩改为服务端权威记录：对局结束时由服务端按真实结算自动入榜，客户端不再上报，杜绝分数与模式篡改' },
+        { type: 'improve', text: 'AI 玩家成绩不再进入排行榜；单机成绩提交增加 IP 限频与分数合理性校验' }
+      ]
+    },
+    {
       version: 'v1.4.0',
       date: '2026-09-10',
       items: [
@@ -1081,56 +1113,39 @@
 
     var mode = (App.singleStartedAt != null) ? 'single' : 'online';
     var playerCount = g.playerCount || 0;
-
-    // 自动提交 AI 成绩到排行榜（单机模式始终提交，联机模式仅由 0 号位提交以避免重复）
-    var canSubmitAI = App.singleStartedAt != null || App.yourSeat === 0;
-    if (canSubmitAI && global.fetch && r) {
-      r.forEach(function (p) {
-        if (!p.isAI || p.cash <= 0) return;
-        global.fetch('/api/leaderboard/qualify', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ score: p.cash })
-        }).then(function (resp) { return resp.json(); }).then(function (data) {
-          if (data && data.ok && data.qualifies) {
-            global.fetch('/api/leaderboard/submit', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ name: p.name, score: p.cash, mode: mode, playerCount: playerCount, isAI: true })
-            }).catch(function () {});
-          }
-        }).catch(function () {});
-      });
-    }
+    var ruleMode = g.mode === 'tycoon' ? 'tycoon' : 'classic';
+    // 分榜上下文：结算后的排行榜入口统一定位到本局对应的模式/人数
+    var lbContext = { mode: mode, playerCount: playerCount, ruleMode: ruleMode };
+    // AI 成绩不再进入排行榜：榜单只收真人成绩，联机成绩由服务端权威记录
 
     // 本机玩家最终资产（仅人类玩家参与交互式上榜）
     var myCash = (g.players[App.yourSeat]) ? g.players[App.yourSeat].cash : 0;
 
-    // 检查分数是否能上榜，能上榜则邀请填写姓名
-    try {
-      if (global.fetch) {
+    // 单机成绩可自愿填写昵称上榜；联机成绩已由服务端自动记录，无需也不允许再提交
+    if (global.fetch && mode === 'single') {
+      try {
         global.fetch('/api/leaderboard/qualify', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ score: myCash })
+          body: JSON.stringify({ score: myCash, mode: mode, playerCount: playerCount })
         }).then(function (resp) { return resp.json(); }).then(function (data) {
           if (data && data.ok && data.qualifies) {
-            App.showLeaderboardEntry(myCash, mode, playerCount, lis);
+            App.showLeaderboardEntry(myCash, lbContext, lis);
           } else {
-            App.showEndGameRanking(lis);
+            App.showEndGameRanking(lis, lbContext);
           }
         }).catch(function () {
-          App.showEndGameRanking(lis);
+          App.showEndGameRanking(lis, lbContext);
         });
         return; // 异步等待结果后再弹窗
-      }
-    } catch (e) { /* 降级到普通结算 */ }
+      } catch (e) { /* 降级到普通结算 */ }
+    }
 
-    App.showEndGameRanking(lis);
+    App.showEndGameRanking(lis, lbContext);
   };
 
   // 游戏结束 - 不上榜，直接展示排名
-  App.showEndGameRanking = function (lis) {
+  App.showEndGameRanking = function (lis, context) {
     showModal('<h3>' + icon('trophy') + '游戏结束</h3><p>最终排名（总资产）：</p><ul class="end-ranking">' + lis + '</ul>' +
               '<div class="modal-actions">' +
                 '<button class="secondary" id="end-leaderboard">' + icon('table') + '查看排行榜</button>' +
@@ -1140,17 +1155,26 @@
               { onClose: function () { App.showStartModal(); } });
     $('end-restart').onclick = function () { closeModal(); App.showStartModal(); };
     var lbBtn = $('end-leaderboard');
-    if (lbBtn) lbBtn.onclick = function () { App.showLeaderboard(lis); };
+    if (lbBtn) lbBtn.onclick = function () { App.showLeaderboard(lis, 0, context); };
   };
 
-  // 游戏结束 - 邀请填写姓名上榜
-  App.showLeaderboardEntry = function (score, mode, playerCount, rankingLis) {
-    // 预填上次昵称（联机模式用 lobby 名，单机用"你"）
+  // 分榜名称（用于弹窗标题与提示）
+  function lbBucketLabel(mode, playerCount) {
+    return (mode === 'online' ? '联机' : '单机') + ' · ' + playerCount + ' 人局';
+  }
+
+  // 游戏结束 - 邀请填写姓名上榜（仅单机；联机由服务端自动记录）
+  App.showLeaderboardEntry = function (score, context, rankingLis) {
+    context = context || {};
+    var mode = context.mode === 'online' ? 'online' : 'single';
+    var playerCount = context.playerCount || 3;
+    // 预填上次昵称
     var defaultName = '';
     try { defaultName = localStorage.getItem('acquire-name') || ''; } catch (e) {}
     if (!defaultName) defaultName = '';
     showModal('<h3>' + icon('crown') + '恭喜上榜！</h3>' +
-              '<p>你的最终资产 <b class="amount">' + money(score) + '</b> 可进入全服排行榜前 10 名！</p>' +
+              '<p>你的最终资产 <b class="amount">' + money(score) + '</b> 可进入 <b>' +
+              escapeHtmlInline(lbBucketLabel(mode, playerCount)) + '</b> 分榜前 20 名！</p>' +
               '<p>请输入你的姓名（最多 16 字）：</p>' +
               '<div class="lobby-row"><input type="text" id="lb-name" maxlength="16" placeholder="输入姓名" value="' + escapeHtmlInline(defaultName) + '"></div>' +
               '<div class="modal-actions">' +
@@ -1158,87 +1182,167 @@
                 '<button id="lb-submit">' + icon('check') + '提交上榜</button>' +
               '</div>',
               // 关掉 = 跳过填名，回到本局排名，不会丢掉结算结果
-              { onClose: function () { App.showEndGameRanking(rankingLis); } });
+              { onClose: function () { App.showEndGameRanking(rankingLis, context); } });
     var inp = $('lb-name');
     if (inp) {
       inp.focus();
       inp.select();
       inp.onkeydown = function (e) { if (e.key === 'Enter') $('lb-submit').onclick(); };
     }
-    $('lb-skip').onclick = function () { App.showEndGameRanking(rankingLis); };
+    $('lb-skip').onclick = function () { App.showEndGameRanking(rankingLis, context); };
     $('lb-submit').onclick = function () {
       var name = ($('lb-name').value || '').trim();
       if (!name) { App.toast('请输入姓名', 'error'); return; }
-      // 提交到服务端
+      // 记住昵称，下次自动预填
+      try { localStorage.setItem('acquire-name', name); } catch (e) {}
+      // 提交到服务端（单机分榜；ruleMode 仅作展示元数据）
       try {
         global.fetch('/api/leaderboard/submit', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ name: name, score: score, mode: mode, playerCount: playerCount })
+          body: JSON.stringify({
+            name: name, score: score, mode: mode, playerCount: playerCount,
+            ruleMode: context.ruleMode || 'classic'
+          })
         }).then(function (resp) { return resp.json(); }).then(function (data) {
-          // 提交后展示排行榜（附带本局排名）
-          App.showLeaderboard(rankingLis, data && data.rank ? data.rank : 0);
+          // 提交后展示对应分榜（附带本局名次高亮）
+          App.showLeaderboard(rankingLis, data && data.rank ? data.rank : 0, context);
         }).catch(function () {
-          App.showEndGameRanking(rankingLis);
+          App.showEndGameRanking(rankingLis, context);
         });
       } catch (e) {
-        App.showEndGameRanking(rankingLis);
+        App.showEndGameRanking(rankingLis, context);
       }
     };
   };
 
-  // 展示全服排行榜（rankingLis 可选，附带本局排名；myRank 可选，高亮自己的名次）
-  App.showLeaderboard = function (rankingLis, myRank) {
-    showModal('<h3>' + icon('table') + '全服排行榜</h3><p>前 10 名（按最终资产排序，不限模式与人数）</p>' +
-              '<div id="lb-loading" class="action-hint">' + icon('info') + '加载中...</div>');
-    try {
-      global.fetch('/api/leaderboard').then(function (resp) { return resp.json(); }).then(function (data) {
-        if (!data || !data.ok) {
-          $('lb-loading').innerHTML = '<span class="action-hint">' + icon('info') + '暂无排行榜数据</span>';
-          return;
-        }
-        var entries = data.entries || [];
-        var html = '';
-        if (entries.length === 0) {
-          html = '<p class="action-hint">尚无上榜记录，快来成为第一名！</p>';
-        } else {
-          html = '<ul class="end-ranking lb-list">';
-          entries.forEach(function (e, i) {
-            var cls = (i === 0 ? 'first' : '');
-            if (myRank && (i + 1) === myRank) cls += ' you';
-            var dateStr = '';
-            if (e.date) {
-              var d = new Date(e.date);
-              function p(n) { return n < 10 ? '0' + n : '' + n; }
-              dateStr = d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate());
-            }
-            html += '<li class="' + cls + '">' +
-                      '<span class="rank">#' + (i + 1) + ' ' + escapeHtmlInline(e.name) +
-                        (e.isAI ? ' <span class="ai-badge">' + icon('robot') + 'AI</span>' : '') +
-                        ' <span class="lb-meta">' + escapeHtmlInline(e.mode) + ' · ' + e.playerCount + '人 · ' + dateStr + '</span>' +
-                        (myRank && (i + 1) === myRank ? ' <span class="you-badge">你</span>' : '') +
-                      '</span>' +
-                      '<span class="amount">' + money(e.score) + '</span>' +
-                    '</li>';
-          });
-          html += '</ul>';
-        }
-        var actions = '<div class="modal-actions">' +
-          (rankingLis ? '<button class="secondary" id="lb-back-result">' + icon('trophy') + '本局排名</button>' : '') +
-          '<button id="lb-close">' + icon('refresh') + (rankingLis ? '再来一局' : '返回') + '</button>' +
-        '</div>';
-        showModal('<h3>' + icon('table') + '全服排行榜</h3><p>前 10 名（按最终资产排序，不限模式与人数）</p>' + html + actions,
-                  { onClose: function () { App.showStartModal(); } });
-        var closeBtn = $('lb-close');
-        if (closeBtn) closeBtn.onclick = function () { closeModal(); App.showStartModal(); };
-        var backBtn = $('lb-back-result');
-        if (backBtn) backBtn.onclick = function () { App.showEndGameRanking(rankingLis); };
-      }).catch(function () {
-        $('lb-loading').innerHTML = '<span class="action-hint">' + icon('alert') + '加载失败，请稍后重试</span>';
-      });
-    } catch (e) {
-      $('lb-loading').innerHTML = '<span class="action-hint">' + icon('alert') + '加载失败</span>';
+  // 展示全服排行榜（分榜：单机/联机 × 人数）
+  // rankingLis 可选：附带本局排名返回入口；myRank 可选：高亮本局名次
+  // context 可选：{ mode, playerCount }，打开时定位到本局对应的分榜
+  App.showLeaderboard = function (rankingLis, myRank, context) {
+    context = context || {};
+    function countsFor(m) { return m === 'online' ? [2, 3, 4, 5, 6] : [3, 4, 5, 6]; }
+    var state = { mode: context.mode === 'online' ? 'online' : 'single', count: 0 };
+    var initialCounts = countsFor(state.mode);
+    state.count = initialCounts.indexOf(context.playerCount) >= 0
+      ? context.playerCount
+      : initialCounts[0];
+    // 本局名次只在对应分榜高亮
+    var myRankMode = (context.mode === 'online' || context.mode === 'single') ? context.mode : null;
+    var myRankCount = context.playerCount || 0;
+
+    function formatDate(ts) {
+      if (!ts) return '';
+      var d = new Date(ts);
+      function p(n) { return n < 10 ? '0' + n : '' + n; }
+      return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate());
     }
+
+    function emptyBox(msg) {
+      var box = $('lb-list');
+      if (!box) return;
+      box.className = 'action-hint';
+      box.innerHTML = icon('info') + escapeHtmlInline(msg);
+    }
+
+    function renderList(entries) {
+      var box = $('lb-list');
+      if (!box) return;
+      if (!entries.length) {
+        emptyBox('该分榜暂无记录，快来抢占第一！');
+        return;
+      }
+      var highlight = (myRank && myRankMode === state.mode && myRankCount === state.count) ? myRank : 0;
+      var html = '<ul class="end-ranking lb-list">';
+      entries.forEach(function (e, i) {
+        var cls = (i === 0 ? 'first' : '');
+        if (highlight && (i + 1) === highlight) cls += ' you';
+        var meta = (e.ruleMode === 'tycoon' ? '大亨' : '经典') + ' · ' + formatDate(e.date);
+        html += '<li class="' + cls + '">' +
+                  '<span class="rank">#' + (i + 1) + ' ' + escapeHtmlInline(e.name) +
+                    ' <span class="lb-meta">' + meta + '</span>' +
+                    (highlight && (i + 1) === highlight ? ' <span class="you-badge">你</span>' : '') +
+                  '</span>' +
+                  '<span class="amount">' + money(e.score) + '</span>' +
+                '</li>';
+      });
+      html += '</ul>';
+      box.className = '';
+      box.innerHTML = html;
+    }
+
+    function loadEntries() {
+      var mode = state.mode, count = state.count;
+      var box = $('lb-list');
+      if (!box) return;
+      box.className = 'action-hint';
+      box.innerHTML = icon('info') + '加载中...';
+      try {
+        global.fetch('/api/leaderboard?mode=' + mode + '&count=' + count)
+          .then(function (resp) { return resp.json(); })
+          .then(function (data) {
+            if (state.mode !== mode || state.count !== count) return; // 已切换分榜，丢弃旧响应
+            if (!data || !data.ok) { emptyBox('暂无排行榜数据'); return; }
+            renderList(data.entries || []);
+          })
+          .catch(function () {
+            if (state.mode === mode && state.count === count) emptyBox('加载失败，请稍后重试');
+          });
+      } catch (e) {
+        emptyBox('加载失败');
+      }
+    }
+
+    function render() {
+      var counts = countsFor(state.mode);
+      var modeHtml = '<div class="mode-toggle lb-mode-toggle">' +
+        '<button class="mode-btn' + (state.mode === 'single' ? ' active' : '') + '" data-lb-mode="single">单机</button>' +
+        '<button class="mode-btn' + (state.mode === 'online' ? ' active' : '') + '" data-lb-mode="online">联机</button>' +
+      '</div>';
+      var countHtml = '<div class="mode-toggle lb-count-toggle">' + counts.map(function (n) {
+        return '<button class="mode-btn' + (state.count === n ? ' active' : '') +
+               '" data-lb-count="' + n + '">' + n + ' 人</button>';
+      }).join('') + '</div>';
+      var actions = '<div class="modal-actions">' +
+        (rankingLis ? '<button class="secondary" id="lb-back-result">' + icon('trophy') + '本局排名</button>' : '') +
+        '<button id="lb-close">' + icon('refresh') + (rankingLis ? '再来一局' : '返回') + '</button>' +
+      '</div>';
+      showModal('<h3>' + icon('table') + '全服排行榜</h3>' +
+                '<p>按模式与人数分榜 · 每榜前 20 名</p>' +
+                '<div class="lb-filters">' + modeHtml + countHtml + '</div>' +
+                '<div id="lb-list" class="action-hint">' + icon('info') + '加载中...</div>' +
+                actions,
+                { onClose: function () { App.showStartModal(); } });
+
+      var modalEl = $('modal');
+      var modeWrap = modalEl.querySelector('.lb-mode-toggle');
+      if (modeWrap) modeWrap.addEventListener('click', function (e) {
+        var btn = e.target.closest('[data-lb-mode]');
+        if (!btn) return;
+        var m = btn.getAttribute('data-lb-mode');
+        if (m === state.mode) return;
+        state.mode = (m === 'online') ? 'online' : 'single';
+        state.count = countsFor(state.mode)[0];
+        render(); // 人数档位随模式变化，整体重绘并加载新分榜
+      });
+      var countWrap = modalEl.querySelector('.lb-count-toggle');
+      if (countWrap) countWrap.addEventListener('click', function (e) {
+        var btn = e.target.closest('[data-lb-count]');
+        if (!btn) return;
+        var c = parseInt(btn.getAttribute('data-lb-count'), 10);
+        if (c === state.count) return;
+        state.count = c;
+        render();
+      });
+      var closeBtn = $('lb-close');
+      if (closeBtn) closeBtn.onclick = function () { closeModal(); App.showStartModal(); };
+      var backBtn = $('lb-back-result');
+      if (backBtn) backBtn.onclick = function () { App.showEndGameRanking(rankingLis, context); };
+
+      loadEntries();
+    }
+
+    render();
   };
 
   // 上报单机对局记录到后台统计接口（fire-and-forget，失败静默）
@@ -1273,6 +1377,7 @@
   App.showStartModal = function () {
     if (App.adapter) { App.adapter.destroy(); App.adapter = null; }
     var selectedMode = 'classic';
+    var selectedAILevel = readAILevel();
     var modeDesc = {
       classic: '经典模式：并购时前 2 名股东获得分红（股价 × 10 / × 5）',
       tycoon: '大亨模式：并购时前 3 名股东均获得分红（按股价查官方大亨红利表）；仅 2 位股东时忽略第三大股东红利；唯一股东得第一+第三档'
@@ -1284,6 +1389,17 @@
              '</div>' +
              '<p class="mode-desc">' + modeDesc[selectedMode] + '</p>';
     }
+    // AI 难度：三档，仅影响 AI 决策，不改变规则
+    function renderDiffSection() {
+      var html = '<div class="mode-toggle" id="diff-section">';
+      for (var i = 0; i < AI_LEVELS.length; i++) {
+        var lv = AI_LEVELS[i];
+        html += '<button class="mode-btn' + (selectedAILevel === lv ? ' active' : '') + '" data-diff="' + lv + '">' +
+                AI_LEVEL_LABEL[lv] + '</button>';
+      }
+      html += '</div><p class="mode-desc">' + AI_LEVEL_DESC[selectedAILevel] + '</p>';
+      return html;
+    }
     var opts = '';
     for (var n = 3; n <= 6; n++) {
       opts += '<button class="chain-btn" data-n="' + n + '"><span class="swatch" style="background:var(--accent)"></span>' +
@@ -1292,13 +1408,15 @@
     var onlineBtn = '<button class="chain-btn online-btn" id="btn-online">' + icon('users') +
                     '<span class="btn-name">在线联机</span><span class="info">与朋友在线对战</span></button>';
     var lbBtn = '<button class="chain-btn online-btn" id="btn-leaderboard">' + icon('table') +
-                '<span class="btn-name">全服排行榜</span><span class="info">查看前 10 名</span></button>';
+                '<span class="btn-name">全服排行榜</span><span class="info">单机/联机分榜 · 每榜前 20 名</span></button>';
     var clBtn = '<button class="chain-btn online-btn" id="btn-changelog-start">' + icon('clock') +
                 '<span class="btn-name">更新日志</span><span class="info">查看版本更新内容</span></button>';
     showModal('<img src="cover.jpg" alt="并购 Acquire" class="modal-cover">' +
               '<h3>' + icon('crown') + '并购 Acquire</h3><p>选择模式：</p>' +
               '<p class="modal-section-title">单机 vs AI</p>' +
-              '<div id="mode-section">' + renderModeSection() + '</div>' + opts +
+              '<div id="mode-section">' + renderModeSection() + '</div>' +
+              '<p class="modal-section-title">AI 难度</p>' +
+              '<div id="diff-wrap">' + renderDiffSection() + '</div>' + opts +
               '<p class="modal-section-title">联机</p>' + onlineBtn +
               '<p class="modal-section-title">排行榜</p>' + lbBtn +
               '<p class="modal-section-title">其他</p>' + clBtn,
@@ -1320,9 +1438,23 @@
         modeSection.innerHTML = renderModeSection();
       });
     }
+    // AI 难度切换
+    var diffWrap = $('diff-wrap');
+    if (diffWrap) {
+      diffWrap.addEventListener('click', function (e) {
+        var btn = e.target.closest('[data-diff]');
+        if (!btn) return;
+        var lv = btn.getAttribute('data-diff');
+        if (AI_LEVELS.indexOf(lv) < 0) return;
+        selectedAILevel = lv;
+        diffWrap.innerHTML = renderDiffSection();
+      });
+    }
     var btns = $('modal').querySelectorAll('[data-n]');
     for (var i = 0; i < btns.length; i++) {
-      btns[i].onclick = function () { App.start(parseInt(this.getAttribute('data-n'), 10), selectedMode); };
+      btns[i].onclick = function () {
+        App.start(parseInt(this.getAttribute('data-n'), 10), selectedMode, selectedAILevel);
+      };
     }
     var ob = $('btn-online');
     if (ob) ob.onclick = function () { Lobby.enter(); };
