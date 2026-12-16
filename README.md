@@ -57,6 +57,10 @@ npm start
 
 ### Cloudflare 部署
 
+推送到 `Ethan9123/acquire-llm` 的 `main` 分支后，[GitHub Actions](https://github.com/Ethan9123/acquire-llm/actions/workflows/deploy.yml) 自动测试和打包。通过后发布最新提交，核对正式站首页版本并测试联机房间。也可在 Actions 中选择 `main` 手动运行。若发布后的检查失败，请查看日志，流程不会自动回滚。
+
+部署凭据存放在 GitHub 的 `production` 环境中，仅允许 `main` 分支使用。`CLOUDFLARE_ACCOUNT_ID` 为账户 ID，`CLOUDFLARE_API_TOKEN` 使用限定到现有 Worker `acquire-llm` 的 Editor 令牌。更换令牌后可在最新一次运行中重试失败的部署任务。
+
 正式站点为 [acquire.try-board-game.uk](https://acquire.try-board-game.uk/)。Worker 提供网页和 WebSocket，每个房间的状态由单独的 Durable Object 保存。玩家使用原浏览器中的重连凭证恢复座位。
 
 ```powershell

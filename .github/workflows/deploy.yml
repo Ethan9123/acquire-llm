@@ -1,0 +1,85 @@
+name: Deploy to Cloudflare
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  WRANGLER_SEND_METRICS: "false"
+  WRANGLER_HIDE_BANNER: "true"
+
+jobs:
+  verify:
+    if: github.repository == 'Ethan9123/acquire-llm' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Test game and multiplayer
+        run: |
+          npm test
+          npm run test:online
+          node test_ui.js
+      - name: Build Worker and static assets
+        run: npx --no-install wrangler deploy --dry-run
+
+  deploy:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: production
+      url: https://acquire.try-board-game.uk/
+    concurrency:
+      group: acquire-llm-production
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Check main still points to this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          head_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          if [ "$head_sha" != "$GITHUB_SHA" ]; then
+            echo "::error::This run is outdated. Deploy the latest main commit instead."
+            exit 1
+          fi
+      - name: Publish acquire-llm
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            echo "::error::Configure CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID in production, then re-run this job."
+            exit 1
+          fi
+          npx --no-install wrangler deploy --message "GitHub main $GITHUB_SHA"
+      - name: Verify live revision and WebSocket room
+        run: |
+          for attempt in {1..12}; do
+            if curl -fsS --max-time 8 "https://acquire.try-board-game.uk/?revision=$GITHUB_SHA" | grep -F "data-revision=\"$GITHUB_SHA\"" > /dev/null; then
+              node cloudflare/smoke.mjs https://acquire.try-board-game.uk/
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::The public site did not serve the new revision in time."
+          exit 1
