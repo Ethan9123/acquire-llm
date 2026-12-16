@@ -9,21 +9,23 @@
 var E = require('../js/engine.js');
 var AI = require('../js/ai.js').AI;
 var P = require('./protocol.js');
-var logger = require('./logger.js').logger;
 var ACT = P.ACT;
 
 var AI_DELAY_MS = 650;
 
-function NetEngine(room, send, onGameOver) {
+function NetEngine(room, send, onGameOver, options) {
+  options = options || {};
   this.room = room;
   this.send = send; // function(sessionId, obj)
   this.onGameOver = (typeof onGameOver === 'function') ? onGameOver : null;
-  this.gameOverNotified = false;
+  this.gameOverNotified = !!(options.game && options.game.gameOver);
+  this.logger = options.logger || console;
+  this.autoAI = options.autoAI !== false;
   // 从 room.seats 构造 playerSpecs
   var specs = room.seats.map(function (s) {
     return { name: s.name, isAI: s.isAI };
   });
-  this.game = new E.Game(specs, { mode: room.mode || 'classic' });
+  this.game = options.game || new E.Game(specs, { mode: room.mode || 'classic' });
   // 联机 AI 同样使用信息屏蔽，难度由房主设置
   this.ai = new AI({ hiddenHands: true, difficulty: room.aiDifficulty });
   this.aiTimer = null;
@@ -69,6 +71,7 @@ NetEngine.prototype.publicView = function () {
     chainFounded: g.chainFounded.slice(),
     bankShares: g.bankShares.slice(),
     phase: g.phase,
+    endAfterTurn: !!g.endAfterTurn,
     gameOver: g.gameOver,
     log: g.log.slice(-50),
     pendingMerge: g.pendingMerge ? {
@@ -138,25 +141,38 @@ NetEngine.prototype.applyAction = function (sessionId, action) {
   try {
     switch (action.type) {
       case ACT.PLAY_TILE:
+        if (g.phase !== 'playTile' || typeof action.tile !== 'string' || !g.isPlayable(action.tile)) {
+          throw new Error('当前无法放置此牌');
+        }
         g.playTile(action.tile);
         break;
       case ACT.FOUND_CHAIN:
+        if (!Number.isInteger(action.chain) || action.chain < 0 || action.chain >= E.CHAIN_COUNT) {
+          throw new Error('无效连锁');
+        }
         g.foundChain(action.chain);
         break;
       case ACT.CHOOSE_ACQUIRER:
         g.chooseAcquirer(action.chain);
         break;
       case ACT.RESOLVE_HOLDER:
+        if (![action.hold, action.trade, action.sell].every(function (n) { return Number.isInteger(n) && n >= 0; })) {
+          throw new Error('处置股数无效');
+        }
         g.resolveHolder({ hold: action.hold, trade: action.trade, sell: action.sell });
         break;
       case ACT.BUY_STOCK:
+        if (!Array.isArray(action.shares) || action.shares.length !== E.CHAIN_COUNT ||
+            !action.shares.every(function (n) { return Number.isInteger(n) && n >= 0 && n <= E.MAX_BUY; })) {
+          throw new Error('买入股数无效');
+        }
         g.buyStock(action.shares);
         break;
       case ACT.SKIP_BUY:
         g.skipBuy();
         break;
       case ACT.DECLARE_END:
-        g.declareEnd();
+        g.declareEnd({ keepBuying: true });
         break;
       case ACT.SKIP_PLAY:
         g.skipPlay();
@@ -196,7 +212,7 @@ NetEngine.prototype.abortGame = function (sessionId, hostName) {
     this.send(sessionId, { type: P.S2C.ERROR, message: '当前没有掉线玩家，无需强制结束' });
     return;
   }
-  logger.info('房主强制结束 code=' + this.room.code + ' host=' + hostName);
+  this.logger.info('房主强制结束 code=' + this.room.code + ' host=' + hostName);
   try {
     g.forceEnd(hostName + ' 强制结束本局（有玩家掉线）');
   } catch (err) {
@@ -215,14 +231,14 @@ NetEngine.prototype.afterChange = function () {
     if (!this.gameOverNotified) {
       this.gameOverNotified = true;
       if (this.onGameOver) {
-        try { this.onGameOver(this.room); } catch (e) { logger.error('onGameOver 回调出错: ' + e.message + '\n' + (e.stack || '')); }
+        try { this.onGameOver(this.room); } catch (e) { this.logger.error('onGameOver 回调出错: ' + e.message + '\n' + (e.stack || '')); }
       }
     }
     return;
   }
   var seat = this.currentActorSeat();
   if (seat == null) return;
-  if (this.room.seats[seat].isAI) {
+  if (this.autoAI && this.room.seats[seat].isAI) {
     var self = this;
     this.aiTimer = setTimeout(function () { self.doAIStep(); }, AI_DELAY_MS);
   }
@@ -254,15 +270,10 @@ NetEngine.prototype.doAIStep = function () {
       var hd = this.ai.decide(g);
       g.resolveHolder({ hold: hd.hold, trade: hd.trade, sell: hd.sell });
     } else if (phase === 'buyStock') {
-      var bd = this.ai.decide(g);
-      if (bd.action === 'declareEnd') { g.declareEnd(); }
-      else {
-        var tot = bd.shares.reduce(function (a, b) { return a + b; }, 0);
-        if (tot > 0) g.buyStock(bd.shares); else g.skipBuy();
-      }
+      this.ai.playBuyPhase(g);
     }
   } catch (err) {
-    logger.error('AI 步骤出错: ' + err.message + ' phase=' + phase + '\n' + (err.stack || ''));
+    this.logger.error('AI 步骤出错: ' + err.message + ' phase=' + phase + '\n' + (err.stack || ''));
   }
   this.afterChange();
 };

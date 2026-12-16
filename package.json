@@ -9,7 +9,7 @@
   "scripts": {
     "start": "node server/server.js",
     "update-model-order": "node scripts/update-model-order.js",
-    "test": "node test_ai_game.js && node test_merge.js && node test_comprehensive.js && node test_dead_tile.js && node test_model_order.js && node test_leaderboard.js",
+    "test": "node test_ai_game.js && node test_merge.js && node test_comprehensive.js && node test_dead_tile.js && node test_model_order.js && node test_leaderboard.js && node test_hard_ai.js",
     "test:online": "node test_online.js",
     "test:leaderboard": "node test_leaderboard.js && node test_leaderboard_api.js",
     "test:reconnect": "node test_reconnect_e2e.js",

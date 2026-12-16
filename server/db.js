@@ -85,6 +85,7 @@ async function init() {
 
 // fire-and-forget 写入：错误仅记日志，不阻塞调用方
 function exec(sql, params) {
+  if (process.env.SKIP_STATS === '1') return Promise.resolve();
   return pool.execute(sql, params || []).catch(function (e) {
     logger.error('数据库写入失败: ' + e.message + ' SQL=' + sql);
   });

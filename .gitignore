@@ -1,4 +1,6 @@
 node_modules/
+.wrangler/
+cloudflare/public/
 .trae/
 .workbuddy/
 .trae-html-share-packages/

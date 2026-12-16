@@ -9,6 +9,7 @@
 // 用法：
 //   node test_ai_difficulty.js           # 默认 1000 局（约 1 分钟）
 //   node test_ai_difficulty.js 300       # 快速跑一轮（统计误差较大）
+//   node test_ai_difficulty.js 600 --compare e91c4f2  # 每档对照 600 局
 // ============================================================
 global.window = global;
 require('./js/engine.js');
@@ -42,10 +43,10 @@ LEVELS.forEach(function (lv) {
   stats[lv] = { wins: 0, cash: 0, rankSum: 0, games: 0 };
 });
 
-function playGame(seatLevels) {
-  var g = new E.Game(['AI0', 'AI1', 'AI2']);
+function playGame(seatLevels, createAI, mode) {
+  var g = new E.Game(['AI0', 'AI1', 'AI2'], { mode: mode });
   for (var i = 0; i < 3; i++) g.players[i].isAI = true;
-  var aiBySeat = seatLevels.map(function (lv) { return new AI({ difficulty: lv }); });
+  var aiBySeat = seatLevels.map(createAI);
 
   function actorAI() {
     if (g.phase === 'resolveHolder') return aiBySeat[g.pendingMerge.currentHolder];
@@ -72,11 +73,11 @@ function playGame(seatLevels) {
       var hd = ai.decide(g);
       g.resolveHolder({ hold: hd.hold, trade: hd.trade, sell: hd.sell });
     } else if (phase === 'buyStock') {
-      var bd = ai.decide(g);
-      if (bd.action === 'declareEnd') g.declareEnd();
+      if (ai.playBuyPhase) ai.playBuyPhase(g);
       else {
-        var tot = bd.shares.reduce(function (a, b) { return a + b; }, 0);
-        if (tot > 0) g.buyStock(bd.shares); else g.skipBuy();
+        var bd = ai.decide(g);
+        if (bd.action === 'declareEnd') g.declareEnd();
+        else g.buyStock(bd.shares);
       }
     } else {
       throw new Error('未知阶段 ' + phase);
@@ -87,11 +88,23 @@ function playGame(seatLevels) {
   return g.ranking;
 }
 
+if (process.argv[3] === '--compare') {
+  var ref = process.argv[4];
+  if (!ref) throw new Error('用法：node test_ai_difficulty.js 600 --compare <git-ref>');
+  var originalSource = require('node:child_process').execFileSync(
+    'git', ['show', '--end-of-options', ref + ':js/ai.js'], { encoding: 'utf8', cwd: __dirname }
+  );
+  var originalModule = { exports: {} };
+  new Function('module', 'window', originalSource)(originalModule, { AcquireEngine: E });
+  compare(originalModule.exports.AI, ref);
+  return;
+}
+
 var start = Date.now();
 for (var game = 0; game < NUM_GAMES; game++) {
   Math.random = mulberry32(BASE_SEED + game * 7919);
   var seatLevels = ROTATIONS[game % ROTATIONS.length];
-  var ranking = playGame(seatLevels);
+  var ranking = playGame(seatLevels, function (lv) { return new AI({ difficulty: lv }); });
   for (var k = 0; k < ranking.length; k++) {
     var p = ranking[k];
     var s = stats[seatLevels[p.index]];
@@ -127,3 +140,41 @@ console.log('\n梯度校验 (简单 < 普通 ≤ 困难): ' + (okOrder ? 'PASS' 
 if (!okOrder) process.exitCode = 1;
 
 function pad(s, n) { s = String(s); while (s.length < n) s += ' '; return s; }
+
+function compare(OriginalAI, ref) {
+  var seats = ['new', 'original', 'control'];
+  var games = Math.ceil(NUM_GAMES / 12) * 12;
+  for (var difficulty of ['normal', 'hard']) {
+    var byMode = {};
+    for (var mode of ['classic', 'tycoon']) {
+      var stats = { new: { wins: 0, cash: 0 }, original: { wins: 0, cash: 0 }, control: { wins: 0, cash: 0 } };
+      for (var seed = 0; seed < games / 12; seed++) {
+        for (var first of seats) {
+          var other = seats.filter(function (seat) { return seat !== first; });
+          for (var order of [[first, other[0], other[1]], [first, other[1], other[0]]]) {
+            Math.random = mulberry32(BASE_SEED + seed * 7919);
+            var ranking = playGame(order, function (seat) {
+              var Version = seat === 'new' ? AI : OriginalAI;
+              return new Version({ difficulty: seat === 'control' ? 'normal' : difficulty });
+            }, mode);
+            stats[order[ranking[0].index]].wins++;
+            ranking.forEach(function (player) { stats[order[player.index]].cash += player.cash; });
+          }
+        }
+      }
+      byMode[mode] = stats;
+    }
+    var results = Object.fromEntries(seats.map(function (seat) {
+      var classic = byMode.classic[seat];
+      var tycoon = byMode.tycoon[seat];
+      return [seat, {
+        wins: classic.wins + tycoon.wins,
+        winRate: Number(((classic.wins + tycoon.wins) / games * 100).toFixed(1)),
+        classicWins: classic.wins,
+        tycoonWins: tycoon.wins,
+        averageCash: Math.round((classic.cash + tycoon.cash) / games)
+      }];
+    }));
+    console.log(JSON.stringify({ ref: ref, difficulty: difficulty, games: games, results: results }));
+  }
+}

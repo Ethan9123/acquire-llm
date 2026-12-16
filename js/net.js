@@ -33,6 +33,10 @@
     return proto + '//' + host + '/ws';
   }
 
+  Net.roomUrl = function (code) {
+    return defaultUrl() + (code ? '?room=' + encodeURIComponent(code) : '');
+  };
+
   Net.on = function (type, cb) {
     if (!Net.handlers[type]) Net.handlers[type] = [];
     Net.handlers[type].push(cb);
@@ -92,8 +96,13 @@
         }
       }
     };
-    Net.ws.onclose = function () {
+    Net.ws.onclose = function (event) {
       setStatus('disconnected');
+      if (event.code === 4001) {
+        stopHeartbeat();
+        setStatus('failed');
+        return;
+      }
       if (!Net.explicitlyClosed) scheduleReconnect();
     };
     Net.ws.onerror = function () {

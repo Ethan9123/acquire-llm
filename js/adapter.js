@@ -69,7 +69,7 @@
         case ACT.RESOLVE_HOLDER: g.resolveHolder({ hold: args.hold, trade: args.trade, sell: args.sell }); break;
         case ACT.BUY_STOCK: g.buyStock(args.shares); break;
         case ACT.SKIP_BUY: g.skipBuy(); break;
-        case ACT.DECLARE_END: g.declareEnd(); break;
+        case ACT.DECLARE_END: g.declareEnd({ keepBuying: true }); break;
         case ACT.SKIP_PLAY: g.skipPlay(); break;
       }
     } catch (err) {
@@ -117,12 +117,7 @@
         var hd = this.ai.decide(g);
         g.resolveHolder({ hold: hd.hold, trade: hd.trade, sell: hd.sell });
       } else if (phase === 'buyStock') {
-        var bd = this.ai.decide(g);
-        if (bd.action === 'declareEnd') g.declareEnd();
-        else {
-          var tot = bd.shares.reduce(function (a, b) { return a + b; }, 0);
-          if (tot > 0) g.buyStock(bd.shares); else g.skipBuy();
-        }
+        this.ai.playBuyPhase(g);
       }
     } catch (err) {
       console.error('AI 步骤出错:', err, 'phase:', phase);
@@ -180,6 +175,7 @@
     view.chainFounded = pub.chainFounded.slice();
     view.bankShares = pub.bankShares.slice();
     view.phase = pub.phase;
+    view.endAfterTurn = !!pub.endAfterTurn;
     view.gameOver = pub.gameOver;
     view.log = pub.log.slice();
     view.pendingMerge = pub.pendingMerge ? {

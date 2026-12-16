@@ -31,11 +31,24 @@ var errs = [];
 w.onerror = function (msg) { errs.push(msg); };
 
 App.showStartModal();
-console.log('1. 开局弹窗显示:', !w.document.getElementById('modal-overlay').classList.contains('hidden'));
+var assert = require('node:assert/strict');
+var byId = id => w.document.getElementById(id);
+assert.equal(byId('home').hidden, false);
+byId('btn-guide').click();
+byId('guide-close').click();
+assert(byId('modal-overlay').classList.contains('hidden'));
 
 var btn3 = w.document.querySelector('[data-n="3"]');
 console.log('2. 3人按钮存在:', !!btn3);
-btn3.onclick();
+btn3.click();
+assert.equal(App.game, null);
+byId('btn-local').click();
+assert.equal(App.game.playerCount, 3);
+var currentGame = App.game;
+byId('btn-restart').click();
+byId('keep-playing').click();
+assert.equal(App.adapter.game, currentGame);
+assert.equal(byId('app').inert, false);
 console.log('3. 游戏初始化, 玩家数:', App.game.playerCount);
 
 console.log('4. 棋盘格子数:', w.document.querySelectorAll('#board .cell').length);
@@ -113,4 +126,29 @@ ng.currentPlayer = 0;
 ng.phase = 'buyStock';
 App.render();
 console.log('11. 买股UI渲染: 购买按钮存在:', !!w.document.querySelector('#actions button.success'));
+function plus() { return w.document.querySelector('#actions [data-qty="plus"]'); }
+function minus() { return w.document.querySelector('#actions [data-qty="minus"]'); }
+assert(minus().disabled && w.document.querySelector('#actions button.success').disabled);
+for (var n = 0; n < 3; n++) plus().click();
+assert.equal(App.buyQty[0], 3);
+assert(plus().disabled);
+minus().click();
+assert(!plus().disabled);
+ng.chainSize[0] = 11;
+App.setState(ng);
+byId('btn-declare').click();
+assert(ng.endAfterTurn && !byId('btn-declare'));
+assert.equal(App.buyQty[0], 2);
+minus().click();
+minus().click();
+ng.players[0].cash = 0;
+App.setState(ng);
+assert(plus().disabled);
+ng.players[0].cash = 6000;
+ng.bankShares[0] = 1;
+App.setState(ng);
+plus().click();
+assert(plus().disabled);
+assert.equal(errs.length, 0);
+assert(g.gameOver);
 console.log('--- UI 端到端测试完成 ---');

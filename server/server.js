@@ -649,7 +649,7 @@ function handleMessage(sessionId, msg) {
       try { stats.onGameEnd(r); } catch (e) { logger.error('对局统计写入失败: ' + e.message); }
       // 服务端权威写入排行榜（联机成绩不信客户端自报）
       recordOnlineLeaderboard(r);
-    });
+    }, { logger: logger });
     stats.onGameStart(room);
     logger.info('对局开始 code=' + room.code + ' players=' + room.seats.length + ' mode=' + room.mode);
     broadcastGameStart(room);

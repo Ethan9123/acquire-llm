@@ -113,6 +113,11 @@ console.log('=== 测试 2: 游戏开始 + 状态广播 ===');
   ok(s1.pub.players[1].handCount === 6 && s1.pub.players[1].hand === undefined,
     '公开视图中 Guest 只有 handCount 无 hand');
   ok(s1.pub.players[0].hand === undefined, '公开视图中自己也无 hand（hand 在 priv）');
+  ne.game.chainFounded[0] = true;
+  ne.game.chainSize[0] = 11;
+  ne.game.phase = 'buyStock';
+  ne.game.declareEnd({ keepBuying: true });
+  ok(ne.publicView().endAfterTurn === true && !ne.publicView().gameOver, '公开视图同步已宣布结束、仍可买股');
 })();
 
 console.log('=== 测试 3: 操作校验（非轮到者不能操作）===' );

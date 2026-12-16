@@ -1,0 +1,22 @@
+name = "acquire-llm"
+main = "cloudflare/worker.mjs"
+compatibility_date = "2026-10-14"
+workers_dev = false
+preview_urls = false
+routes = [{ pattern = "acquire.try-board-game.uk", custom_domain = true }]
+
+[build]
+command = "node cloudflare/build-assets.mjs"
+
+[assets]
+directory = "cloudflare/public"
+binding = "ASSETS"
+run_worker_first = ["/ws"]
+
+[[durable_objects.bindings]]
+name = "ROOMS"
+class_name = "AcquireRoom"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["AcquireRoom"]

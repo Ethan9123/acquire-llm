@@ -4,15 +4,16 @@
 
 ## 🎮 在线试玩
 
-**<https://acquire.3i0.cn>** — 浏览器打开即玩，无需安装任何东西。
+**<https://acquire.try-board-game.uk/>** — 浏览器打开即玩，支持单机和在线联机。
 
 ## 玩法
 
-- **开局**：选择 3-6 人对局（单机：1 人类 + 其余 AI；联机：多人 + 可选 AI）
+- **开局**：单机选择模式、3–6 人及 AI 难度，点击「开始对局」。联机点击「在线联机」创建或加入 2–6 人房间。
+- **手机操作**：点击「股票」「玩家」「记录」查看对局信息，再点一次返回棋盘。
 - **AI 难度**：单机开局与联机房间均可选择 简单 / 普通 / 困难，仅影响 AI 决策，不改变规则
 - **每回合**：
-  1. 打一张连锁牌到棋盘对应格（点击手牌或棋盘高亮格）
-  2. 最多购买 3 股股票
+  1. 点击手牌或棋盘高亮格预览落子结果，确认后放置。再次点击所选手牌或按 Esc 可取消。
+  2. 最多购买 3 股股票，面板实时显示总价和购买后的余额。
   3. 自动从牌堆补 1 张牌
 - **放牌结果**：孤立 / 扩张连锁 / 建新连锁 / 触发合并
 - **合并**：较大连锁吞并较小连锁，被吞并连锁股东获奖金，并选择保留原股/换股(2:1)/售出
@@ -40,6 +41,35 @@
 - **数据存储**：`server/leaderboard.json` 文件持久化，进程重启不丢失；旧版单榜数据首次启动时自动迁移并剔除 AI 条目
 
 ## 如何运行
+
+### 本地联机（无需 MySQL）
+
+在 PowerShell 中运行：
+
+```powershell
+npm ci
+$env:SKIP_STATS = '1'
+$env:SKIP_MODEL_REFRESH = '1'
+npm start
+```
+
+打开 [http://localhost:8080/](http://localhost:8080/)，选择「在线联机」创建房间。
+
+### Cloudflare 部署
+
+正式站点为 [acquire.try-board-game.uk](https://acquire.try-board-game.uk/)。Worker 提供网页和 WebSocket，每个房间的状态由单独的 Durable Object 保存。玩家使用原浏览器中的重连凭证恢复座位。
+
+```powershell
+npm ci
+npx wrangler dev --port 18780
+# 另开终端验证本地或正式联机流程
+node cloudflare/smoke.mjs
+node cloudflare/smoke.mjs https://acquire.try-board-game.uk/
+# 发布到 wrangler.toml 中配置的域名
+npx wrangler deploy
+```
+
+Cloudflare 版使用发布时打包的厂商顺序。全服排行榜和 MySQL 管理后台属于 Node.js 版。
 
 ### 单机模式（vs AI）
 
@@ -94,7 +124,8 @@ npm start            # 启动联机服务（默认端口 8080）
 
 ```
 index.html              入口页面
-css/style.css           样式（深色现代风格）
+css/style.css           首页、棋盘与弹窗的响应式布局
+css/skyline.svg         首页城市插画
 js/engine.js            核心引擎（数据模型 + 规则逻辑，纯逻辑无 DOM）
 js/ai.js                AI 对手决策（评分策略）
 js/adapter.js           双模式适配器（LocalAdapter 单机 / OnlineAdapter 联机）

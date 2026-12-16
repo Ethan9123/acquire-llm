@@ -183,6 +183,8 @@
     this.pendingMerge = null; // 合并交互状态
     this.mergeStepIndex = 0;
     this.lastPlacedTile = null;
+    this.placedThisTurn = false;
+    this.endAfterTurn = false; // 已宣布结束：本回合买股、补牌后再结算
     this._init();
   }
 
@@ -219,6 +221,8 @@
         this.players[p2].hand.push(this.tiles.pop());
       }
     }
+    // 先手开局若整手都放不下，同样整手重抽
+    this._exchangeStuckHand();
   };
 
   // 获取格子的邻居 tileId
@@ -259,16 +263,17 @@
     return { type: 'merge', mergeChains: uniqChains };
   };
 
+  // 还有没有没开张的连锁。七家都在场上时，连着独立地块也可以放，只是不成立公司。
+  Game.prototype.hasOpenChain = function () {
+    for (var c = 0; c < CHAIN_COUNT; c++) {
+      if (!this.chainFounded[c]) return true;
+    }
+    return false;
+  };
+
   // 判断牌是否可打（死牌检测）
   Game.prototype.isPlayable = function (tileId) {
     var res = this.analyzeTile(tileId);
-    if (res.type === 'found') {
-      // 需至少一家未成立连锁可选；全部已成立则该牌不可打（临时死牌）
-      for (var c = 0; c < CHAIN_COUNT; c++) {
-        if (!this.chainFounded[c]) return true;
-      }
-      return false;
-    }
     if (res.type === 'merge') {
       // 安全链判定：吞并方必须是最大连锁之一，且所有被吞并方均不可为安全链
       var sizes = res.mergeChains.map(function (c) { return this.chainSize[c]; }, this);
@@ -295,15 +300,9 @@
     return safeCount >= 2;
   };
 
-  // 临时死牌：会成立第 8 家连锁（7 家已成立时）；连锁被吞并后可能变可打
-  Game.prototype.isTemporarilyUnplayable = function (tileId) {
-    if (this.board[tileId]) return false;
-    var res = this.analyzeTile(tileId);
-    if (res.type !== 'found') return false;
-    for (var c = 0; c < CHAIN_COUNT; c++) {
-      if (!this.chainFounded[c]) return false;
-    }
-    return true;
+  // 七家都开张时，挨着独立地块的牌仍然可以放，只是不成公司。不再把它当成临时死牌。
+  Game.prototype.isTemporarilyUnplayable = function () {
+    return false;
   };
 
   // 当前玩家是否有任何可打的牌
@@ -326,6 +325,7 @@
 
     // 从手牌移除
     player.hand.splice(idx, 1);
+    this.placedThisTurn = true;
     this.lastPlacedTile = tileId;
 
     if (res.type === 'lonely') {
@@ -353,10 +353,15 @@
                     (absorbed.length > 1 ? '（并入 ' + (absorbed.length - 1) + ' 张中立牌）' : ''));
       this._enterBuyStock();
     } else if (res.type === 'found') {
-      // 需要玩家选择成立哪家连锁 -> 进入 found 选择阶段
-      this.board[tileId] = { chain: -1, neutral: true }; // 暂存中立，found 时合并
-      this.pendingFound = { tileId: tileId };
-      this.phase = 'chooseFound';
+      this.board[tileId] = { chain: -1, neutral: true };
+      if (!this.hasOpenChain()) {
+        // 七家都在场上：地块照样相连，留成一片独立区，不进成立公司的选择
+        this.log.push(player.name + ' 放置 ' + tileId + '（与相邻独立地块连成一片，没有空闲连锁，不成公司）');
+        this._enterBuyStock();
+      } else {
+        this.pendingFound = { tileId: tileId };
+        this.phase = 'chooseFound';
+      }
     } else if (res.type === 'merge') {
       // 暂存牌为中立，合并流程中统一处理改色
       this.board[tileId] = { chain: -1, neutral: true };
@@ -378,16 +383,22 @@
     });
     this.chainSize[chainIndex] = cluster.length;
     this.chainFounded[chainIndex] = true;
-    // 创始人免费股：从库存发 1 股（如果库存有）
+    // 创始人奖励：库存有股就发 1 股。25 股都在别人手里时，改发现金，金额等于此刻 1 股的股价。
     var founder = this.players[this.currentPlayer];
-    var gotFree = false;
+    var founderNote = '，库存无股且股价为 0，无创始人奖励';
     if (this.bankShares[chainIndex] > 0) {
       founder.shares[chainIndex] += 1;
       this.bankShares[chainIndex] -= 1;
-      gotFree = true;
+      founderNote = '，获 1 股创始人股';
+    } else {
+      var founderCash = stockPrice(CHAINS[chainIndex].tier, cluster.length);
+      if (founderCash > 0) {
+        founder.cash += founderCash;
+        founderNote = '，库存无股，改发现金 $' + founderCash;
+      }
     }
     this.log.push(this.players[this.currentPlayer].name + ' 在 ' + f.tileId + ' 成立 ' + CHAINS[chainIndex].name +
-                  '（规模 ' + cluster.length + (gotFree ? '，获 1 股创始人股）' : '，库存无股未发创始人股）'));
+                  '（规模 ' + cluster.length + founderNote + '）');
     this.pendingFound = null;
     this._enterBuyStock();
   };
@@ -561,19 +572,17 @@
   // 大亨模式特例1：若结算时仅 2 位股东，忽略第三大股东红利（仅发两档）
   // 大亨模式特例2：唯一股东获得第一+第三档（跳过第二档）
   // 经典模式特例：唯一股东获得第一+第二档
-  Game.prototype._payBonus = function (chain, size) {
-    var self = this;
-    var bonus = bonusFor(CHAINS[chain].tier, size, this.mode);
-    var tiers = (this.mode === 'tycoon') ? 3 : 2;
+  function bonusPayments(shares, bonus, mode) {
+    var tiers = mode === 'tycoon' ? 3 : 2;
     function roundUp100(x) { return Math.ceil(x / 100) * 100; }
     // 收集持有人并按持股数降序
     var holders = [];
-    for (var i = 0; i < this.playerCount; i++) {
-      if (this.players[i].shares[chain] > 0) holders.push({ idx: i, n: this.players[i].shares[chain] });
+    for (var i = 0; i < shares.length; i++) {
+      if (shares[i] > 0) holders.push({ idx: i, n: shares[i] });
     }
-    if (holders.length === 0) return;
+    if (holders.length === 0) return [];
     // 大亨模式特例：仅 2 位股东时，忽略第三大股东红利
-    if (this.mode === 'tycoon' && holders.length === 2) tiers = 2;
+    if (mode === 'tycoon' && holders.length === 2) tiers = 2;
     holders.sort(function (a, b) { return b.n - a.n; });
 
     // 按持股数分组（并列股东同组）
@@ -587,15 +596,12 @@
     }
 
     // 大亨模式特例：唯一股东获得第一+第三档（跳过第二档）
-    if (this.mode === 'tycoon' && groups.length === 1 && groups[0].length === 1) {
-      var amount = bonus[0] + bonus[2];
-      var holder = groups[0][0];
-      self.players[holder.idx].cash += amount;
-      this.log.push('奖金：' + self.players[holder.idx].name + '（唯一股东）得 $' + amount);
-      return;
+    if (mode === 'tycoon' && holders.length === 1) {
+      return [{ holders: groups[0], each: bonus[0] + bonus[2], label: '唯一股东' }];
     }
 
     var tierNames = ['第一大股东', '第二大股东', '第三大股东'];
+    var payments = [];
 
     // 逐组分配：每组占据 min(组人数, 剩余层数) 个奖金层；
     // 若为最后一个有人的组且仍有未分配层，剩余奖金也归该组（向上合并）
@@ -611,15 +617,28 @@
         while (tierIdx < tiers) { amount += bonus[tierIdx]; tierIdx++; }
       }
       var each = group.length > 1 ? roundUp100(amount / group.length) : amount;
-      var word = group.length > 1 ? '各得' : '得';
       var label;
       if (groups.length === 1 && group.length === 1) label = '唯一股东';
       else if (gi === 0 && group.length > 1) label = '并列第一';
       else label = tierNames[gi];
-      group.forEach(function (h) { self.players[h.idx].cash += each; });
-      this.log.push('奖金：' + group.map(function (h) { return self.players[h.idx].name; }).join('、') +
-                    '（' + label + '）' + word + ' $' + each);
+      payments.push({ holders: group, each: each, label: label });
     }
+    return payments;
+  }
+
+  Game.prototype._payBonus = function (chain, size) {
+    var shares = this.players.map(function (player) { return player.shares[chain]; });
+    var bonus = bonusFor(CHAINS[chain].tier, size, this.mode);
+    var players = this.players;
+    var log = this.log;
+    bonusPayments(shares, bonus, this.mode).forEach(function (payment) {
+      var names = payment.holders.map(function (holder) {
+        players[holder.idx].cash += payment.each;
+        return players[holder.idx].name;
+      });
+      var word = names.length > 1 ? '各得' : '得';
+      log.push('奖金：' + names.join('、') + '（' + payment.label + '）' + word + ' $' + payment.each);
+    });
   };
 
   // 处理某持有者的股票处置：action = {hold: n, trade: n, sell: n}
@@ -769,15 +788,21 @@
     this.phase = 'buyStock';
   };
 
-  // 回合结束：弃死牌，补牌，检查终局，切换玩家
+  // 回合结束。60 周年 / RGS：先为本回合实际放下的那一块补 1 张，
+  // 再检查整手，把会合并两家以上安全连锁的地块移出游戏并补等量。
+  // 补进来的新死牌留到下一回合的这一步再弃。没放下地块就不补那 1 张。
   Game.prototype._endTurn = function () {
     var player = this.players[this.currentPlayer];
-    // 官方规则：先弃掉永久死牌（移出游戏并补抽等量），
-    // 之后抽到的死牌须等下一回合才能弃
-    this._discardDeadTiles();
-    // 补牌
-    if (this.tiles.length > 0) {
+    if (this.placedThisTurn && this.tiles.length > 0) {
       player.hand.push(this.tiles.pop());
+    }
+    this.placedThisTurn = false;
+    this._discardDeadTiles();
+    // 已经宣布结束：补完本回合的牌再结算，不交给下一位
+    if (this.endAfterTurn) {
+      this.endAfterTurn = false;
+      this._endGame();
+      return;
     }
     // 检查终局
     if (this._checkEnd()) {
@@ -793,6 +818,7 @@
       guard++;
     }
     this.phase = 'playTile';
+    if (!this.gameOver) this._exchangeStuckHand();
   };
 
   // 终局判定（仅防僵局强制结束；41格/全安全由玩家主动宣布）
@@ -822,12 +848,17 @@
            founded.some(function (c) { return this.chainSize[c] >= END_SIZE; }, this);
   };
 
-  // 主动宣布结束（仅打牌后的 buyStock 阶段可调用）
-  Game.prototype.declareEnd = function () {
+  // 宣布结束后，先把这一回合买完（或明确不买）、补完牌，再结算。
+  // keepBuying：人还要在买股面板里操作。电脑宣布时不传，等于本回合不再买。
+  Game.prototype.declareEnd = function (opts) {
     if (this.gameOver) throw new Error('游戏已结束');
-    if (this.phase !== 'buyStock') throw new Error('只能在打牌后宣布结束');
+    if (this.phase !== 'buyStock' && this.phase !== 'playTile') throw new Error('只能在自己的回合宣布结束');
     if (!this.canDeclareEnd()) throw new Error('当前不满足结束条件');
-    this._endGame();
+    if (!this.endAfterTurn) {
+      this.endAfterTurn = true;
+      this.log.push(this.players[this.currentPlayer].name + ' 宣布结束：买完股票并补牌后结算');
+    }
+    if (this.phase === 'buyStock' && !(opts && opts.keepBuying)) this.skipBuy();
   };
 
   // 联机专用：房主强制结束本局（对局被掉线方卡死时的自救出口），
@@ -858,14 +889,17 @@
     }
     // 排名
     var ranking = this.players.slice().sort(function (a, b) { return b.cash - a.cash; });
-    this.log.push('游戏结束！胜者：' + ranking[0].name + '（$' + ranking[0].cash + '）');
+    var topCash = ranking[0].cash;
+    var winners = ranking.filter(function (p) { return p.cash === topCash; });
+    this.log.push(winners.length > 1
+      ? '游戏结束！并列第一：' + winners.map(function (p) { return p.name; }).join('、') + '（$' + topCash + '）'
+      : '游戏结束！胜者：' + ranking[0].name + '（$' + topCash + '）');
     this.ranking = ranking;
   };
 
-  // 官方规则：回合结束检查手牌，弃掉所有永久死牌（会合并 2+ 安全链，
-  // 永远不会变可打），面朝上移出游戏并从牌堆补抽等量。
-  // 建第 8 家连锁等临时不可放置的牌不算死牌，不得弃掉。
-  // 新抽到的死牌须等下一回合才能弃（本方法每回合结束只执行一次）。
+  // 回合结束只查一次：会合并两家以上安全连锁的地块移出游戏（放回盒子，不进牌堆），
+  // 并从牌堆补等量。这一步新抽到的死牌留到下一回合。
+  // 只有会合并两家以上安全连锁的地块才移出游戏。连着独立地块、但没有空闲连锁的牌可以放，不在这里弃。
   Game.prototype._discardDeadTiles = function () {
     var self = this;
     var player = this.players[this.currentPlayer];
@@ -880,7 +914,31 @@
     this.log.push(player.name + ' 弃掉死牌 ' + dead.join('、') + '（移出游戏），补抽 ' + draw + ' 张');
   };
 
-  // 牌堆耗尽或手牌全为临时死牌时，无牌可打则跳过放牌（仍可买股）
+  // 60 周年规则书：回合开始时，若手里每一块都放不下，
+  // 把整手亮出、放回牌堆洗匀，再抽 6 张，然后照常放一块。
+  // 牌堆里还有能放的地块时重复，避免换回同一手死牌。最多 12 次。
+  // 永久死牌只有在「手里还有能放的牌」时，才留到回合结束移出游戏。
+  Game.prototype._exchangeStuckHand = function () {
+    var player = this.players[this.currentPlayer];
+    if (!player || player.hand.length === 0 || this.tiles.length === 0) return;
+    if (this.hasPlayableTile(this.currentPlayer)) return;
+    var tries = 0;
+    var returned = player.hand.length;
+    while (!this.hasPlayableTile(this.currentPlayer) && this.tiles.length > 0 && tries < 12) {
+      this.tiles = this.tiles.concat(player.hand);
+      player.hand = [];
+      shuffle(this.tiles);
+      var draw = Math.min(HAND_SIZE, this.tiles.length);
+      for (var i = 0; i < draw; i++) player.hand.push(this.tiles.pop());
+      tries++;
+    }
+    var tail = this.hasPlayableTile(this.currentPlayer)
+      ? '，现在可以放置'
+      : '，牌堆里仍换不出能放的地块';
+    this.log.push(player.name + ' 的 ' + returned + ' 张地块都放不下，整手放回牌堆洗匀，重抽 ' + tries + ' 次' + tail);
+  };
+
+  // 换过仍没有任何可放的地块时，才跳过放牌（仍可买股）。没放牌，回合结束不额外补牌。
   Game.prototype.canSkipPlay = function () {
     if (this.phase !== 'playTile') return false;
     return !this.hasPlayableTile(this.currentPlayer);
@@ -888,7 +946,7 @@
 
   Game.prototype.skipPlay = function () {
     if (!this.canSkipPlay()) throw new Error('无法跳过放牌');
-    this.log.push(this.players[this.currentPlayer].name + ' 无牌可打，跳过放牌');
+    this.log.push(this.players[this.currentPlayer].name + ' 换过牌堆后仍无地块可放，跳过放牌');
     this._enterBuyStock();
   };
 
@@ -931,6 +989,7 @@
     START_CASH: START_CASH,
     stockPrice: stockPrice,
     bonusFor: bonusFor,
+    bonusPayments: bonusPayments,
     tycoonBonus: tycoonBonus,
     parseTile: parseTile,
     tileId: tileId

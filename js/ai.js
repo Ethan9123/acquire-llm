@@ -13,6 +13,8 @@
 (function (global) {
   'use strict';
   var E = global.AcquireEngine;
+  var Neural = typeof module !== 'undefined' && module.exports
+    ? require('./ai-neural.js') : global.AcquireNeuralAI;
   var CHAINS = E.CHAINS;
   var CHAIN_COUNT = E.CHAIN_COUNT;
   var SAFE_SIZE = E.SAFE_SIZE;
@@ -58,6 +60,7 @@
     this.difficulty = normalizeDifficulty(opts.difficulty);
     this.features = DIFFICULTY_PRESETS[this.difficulty];
     this.noise = typeof opts.noise === 'number' ? opts.noise : this.features.noise;
+    this.tilePreviewPolicy = this.difficulty === 'hard' && Neural ? new AI({ hiddenHands: true }) : null;
   }
 
   // 受控随机性：noise>0 时给评分加均匀扰动，使近似等价局面下决策不唯一；
@@ -102,12 +105,15 @@
     g.board = board;
     g.chainSize = game.chainSize.slice();
     g.chainFounded = game.chainFounded.slice();
+    g.removedTiles = game.removedTiles;
     g.bankShares = game.bankShares.slice();
     g.phase = game.phase;
     g.pendingMerge = game.pendingMerge ? JSON.parse(JSON.stringify(game.pendingMerge)) : null;
     g.pendingFound = game.pendingFound ? JSON.parse(JSON.stringify(game.pendingFound)) : null;
     g.gameOver = game.gameOver;
     g.lastPlacedTile = game.lastPlacedTile;
+    g.placedThisTurn = game.placedThisTurn;
+    g.endAfterTurn = game.endAfterTurn;
     g.mode = game.mode || 'classic';
     g.log = [];
     g.mergeStepIndex = 0;
@@ -254,14 +260,14 @@
 
   // 评估游戏状态从 playerIdx 视角的分数（越高越好）
   // 综合考虑：现金、持股价值、大股东奖金期望、安全连锁稳定性、手牌质量
-  AI.prototype._evaluateState = function (game, playerIdx) {
+  AI.prototype._evaluateState = function (game, playerIdx, publicOnly) {
     if (game.gameOver && game.ranking) {
       var rank = -1;
       for (var r = 0; r < game.ranking.length; r++) {
         if (game.ranking[r].index === playerIdx) { rank = r; break; }
       }
       if (rank === 0) return 1e9;
-      return 1e8 / (rank + 1);
+      return -1e9 - rank * 1e6 + game.ranking[rank].cash;
     }
 
     var p = game.players[playerIdx];
@@ -348,7 +354,7 @@
 
     // 3. 手牌质量（美元量级：估算每张可打牌带来的净资产增量）
     var handValue = 0;
-    for (var i = 0; i < p.hand.length; i++) {
+    for (var i = 0; !publicOnly && i < p.hand.length; i++) {
       var t = p.hand[i];
       if (!game.isPlayable(t)) continue;
       var res = game.analyzeTile(t);
@@ -375,7 +381,7 @@
     score += handValue;
 
     // 4. 对手威胁量化（中晚期考虑；模拟态跳过以控制开销；信息屏蔽模式用位置估算）
-    if (phase !== 'early' && !game._sim) {
+    if (!publicOnly && phase !== 'early' && !game._sim) {
       var oppThreat = this._estimateOpponentThreat(game, playerIdx);
       score -= oppThreat;
     }
@@ -387,6 +393,16 @@
     score += riskAdj;
 
     return score;
+  };
+
+  AI.prototype._evaluatePosition = function (game, playerIdx) {
+    var score = this._evaluateState(game, playerIdx);
+    if (game.gameOver) return score;
+    var rival = 0;
+    for (var i = 0; i < game.playerCount; i++) {
+      if (i !== playerIdx) rival = Math.max(rival, estimateNetWorth(game, i));
+    }
+    return score - rival * 0.55;
   };
 
   // 计算玩家当前排名（0=第一）
@@ -485,7 +501,7 @@
   // 信息屏蔽版威胁估算：不看对手手牌，按棋盘位置概率估算
   // 思路：对每个可触发的合并位置，对手持有连接牌的概率 ≈ 手牌数/场外牌数
   AI.prototype._estimateOpponentThreatHidden = function (game, playerIdx) {
-    var totalHand = 0, myHand = game.players[playerIdx].hand.length;
+    var totalHand = 0;
     for (var op = 0; op < game.playerCount; op++) {
       if (op !== playerIdx) totalHand += game.players[op].hand.length;
     }
@@ -498,7 +514,7 @@
       var neighbors = game._neighbors(t);
       for (var i = 0; i < neighbors.length; i++) {
         var n = neighbors[i];
-        if (game.board[n]) continue; // 只考虑空位
+        if (game.board[n] || game.players[playerIdx].hand.indexOf(n) >= 0) continue;
         var res = game.analyzeTile(n);
         if (res.type !== 'merge') continue;
         if (!game.isPlayable(n)) continue;
@@ -516,41 +532,6 @@
     return maxThreat * 0.25;
   };
 
-  // 信息屏蔽版空位威胁（按位置概率，不看对手手牌）
-  AI.prototype._computeOpponentThreatsHidden = function (game, playerIdx) {
-    var threats = {};
-    var totalHand = 0;
-    for (var op = 0; op < game.playerCount; op++) {
-      if (op !== playerIdx) totalHand += game.players[op].hand.length;
-    }
-    var unknown = game.tiles.length + totalHand;
-    if (unknown <= 0 || totalHand === 0) return threats;
-    var holderProb = Math.min(1, totalHand / unknown);
-    for (var t in game.board) {
-      if (!game.board[t]) continue;
-      var neighbors = game._neighbors(t);
-      for (var i = 0; i < neighbors.length; i++) {
-        var n = neighbors[i];
-        if (game.board[n]) continue;
-        var res = game.analyzeTile(n);
-        var gain = 0;
-        if (res.type === 'merge') {
-          if (!game.isPlayable(n)) continue;
-          for (var opp = 0; opp < game.playerCount; opp++) {
-            if (opp === playerIdx) continue;
-            var og = this._estimateMergeGainFor(game, opp, res);
-            if (og > gain) gain = og;
-          }
-        } else if (res.type === 'grow') {
-          gain = this._opponentGrowThreat(game, playerIdx, res.growChain, n);
-        }
-        if (gain > 0) threats[n] = (threats[n] || 0) + gain * holderProb;
-      }
-    }
-    return threats;
-  };
-
-  // 某连锁扩张对对手的最大收益（不含手牌信息）
   AI.prototype._opponentGrowThreat = function (game, playerIdx, chain, tileId) {
     var curSize = game.chainSize[chain];
     var neutralAbsorbed = this._countAdjacentNeutrals(game, tileId);
@@ -617,6 +598,10 @@
   // ---------- 选牌（合并牌用模拟，其他用启发式+防御性+手牌规划） ----------
 
   AI.prototype.decideTile = function (game) {
+    if (this.tilePreviewPolicy) {
+      var neuralTile = Neural.chooseTile(game, this.tilePreviewPolicy);
+      if (neuralTile) return { action: 'playTile', tile: neuralTile };
+    }
     var p = game.players[game.currentPlayer];
     var best = null, bestScore = -Infinity;
     var phase = getGamePhase(game);
@@ -625,9 +610,8 @@
     // 信息屏蔽模式下用位置概率估算，不读取对手手牌
     // 简单难度不开启威胁预判（省算力，也给人类留下空间）
     var oppThreats = {};
-    if (this.features.defense) {
-      oppThreats = this.hiddenHands ? this._computeOpponentThreatsHidden(game, p.index)
-                                    : this._computeOpponentThreats(game, p.index);
+    if (this.features.defense && !this.hiddenHands) {
+      oppThreats = this._computeOpponentThreats(game, p.index);
     }
 
     // 手牌规划：识别"关键保留牌"（能触发高价值合并/扩张的唯一牌）
@@ -678,7 +662,9 @@
     // 条件：晚期 + 牌堆少 + 候选少 + 非合并牌（合并牌已用模拟评估）
     // 模拟：我出牌+买股 → 对手出牌+买股 → 评估局面
     if (this._shouldUseTwoPly(game, phase, candidates)) {
-      var twoPlyBest = this._twoPlyLookahead(game, p, candidates, phase);
+      var twoPlyBest = this.hiddenHands
+        ? this._publicLookahead(game, p, candidates)
+        : this._twoPlyLookahead(game, p, candidates);
       if (twoPlyBest) return { action: 'playTile', tile: twoPlyBest };
     }
 
@@ -698,67 +684,61 @@
     if (!enabled) return false;
     var maxCandidates = this.features.lookahead >= 2 ? 7 : 6;
     if (candidates.length < 2 || candidates.length > maxCandidates) return false; // 候选过多性能差，过少无意义
-    // 信息屏蔽模式下无法模拟对手响应（看不到对手手牌），退化为 1-ply
-    if (this.hiddenHands) return false;
+    if (this.hiddenHands && this.features.lookahead < 2) return false;
     return true;
   };
 
-  // 终局触发惩罚：出牌后若满足结束条件（任一链≥41 或 所有现存链安全）：
-  // - 我领先：我可在自己的买股阶段抢先宣布，是好棋（小幅加分）
-  // - 我不领先：我不宣布，条件持续满足，对手下回合宜布即输，重罚
-  AI.prototype._endgameTriggerPenalty = function (game, p, tile, res) {
-    var triggered = false;
-    if (res.type === 'grow') {
-      var chain = res.growChain;
-      var newSize = game.chainSize[chain] + 1 + this._countAdjacentNeutrals(game, tile);
-      if (newSize >= END_SIZE) triggered = true;
-      else if (newSize >= SAFE_SIZE && game.chainSize[chain] < SAFE_SIZE) {
-        var allSafe = true;
-        for (var c = 0; c < CHAIN_COUNT; c++) {
-          if (c === chain || !game.chainFounded[c]) continue;
-          if (game.chainSize[c] < SAFE_SIZE) { allSafe = false; break; }
-        }
-        if (allSafe) triggered = true;
-      }
-    } else if (res.type === 'merge') {
-      // 静态估算：取最大者为吞并方（不模拟完整合并流程，控制开销）
-      var maxSize = 0;
-      for (var m = 0; m < res.mergeChains.length; m++) {
-        if (game.chainSize[res.mergeChains[m]] > maxSize) maxSize = game.chainSize[res.mergeChains[m]];
-      }
-      // 合并后吞并方规模 = 所有参与连锁规模之和 + 1（打出牌）+ 相邻中立牌 cluster
-      // 引擎 _absorbVictim 会吸收打出牌相邻的中立牌，必须计入才不漏判终局
-      var neutralAbsorbed = this._countAdjacentNeutrals(game, tile);
-      var totalSize = 1 + neutralAbsorbed;
-      for (var m2 = 0; m2 < res.mergeChains.length; m2++) totalSize += game.chainSize[res.mergeChains[m2]];
-      if (totalSize >= END_SIZE) triggered = true;
-      else if (totalSize >= SAFE_SIZE) {
-        var allSafeM = true;
-        for (var cm = 0; cm < CHAIN_COUNT; cm++) {
-          if (!game.chainFounded[cm]) continue;
-          if (res.mergeChains.indexOf(cm) >= 0) continue; // 吞并方存续（已按最大估），被吞方消失
-          if (game.chainSize[cm] < SAFE_SIZE) { allSafeM = false; break; }
-        }
-        if (allSafeM) triggered = true;
-      }
+  // 联机困难档推演自己的完整行动，停在补牌之前。估值只用自己的手牌和公开持仓。
+  AI.prototype._publicLookahead = function (game, p, candidates) {
+    var best = null, bestScore = -Infinity;
+    var top = candidates.slice().sort(function (a, b) { return b.score - a.score; }).slice(0, 4);
+    for (var i = 0; i < top.length; i++) {
+      var candidate = top[i];
+      var sim = this._simulateMyFullTurn(game, candidate.tile);
+      if (!sim) continue;
+      if (sim.gameOver && sim.ranking[0].index === p.index) return candidate.tile;
+      var score = this._evaluatePosition(sim, p.index) + candidate.score * 20;
+      if (score > bestScore) { bestScore = score; best = candidate.tile; }
     }
-    if (!triggered) return 0;
+    return best;
+  };
 
-    // 我是否领先（净资产含奖金期望）
-    var myWorth = estimateNetWorth(game, p.index);
-    var leading = true;
-    for (var i = 0; i < game.playerCount; i++) {
-      if (i !== p.index && estimateNetWorth(game, i) >= myWorth) { leading = false; break; }
+  AI.prototype._placementMayUnlockEnd = function (game, tile, res) {
+    var chains = res.type === 'grow' ? [res.growChain] : res.mergeChains;
+    if (!chains || !chains.length) return false;
+    var size = 1 + this._countAdjacentNeutrals(game, tile);
+    for (var i = 0; i < chains.length; i++) size += game.chainSize[chains[i]];
+    if (size >= END_SIZE) return true;
+    if (size < SAFE_SIZE) return false;
+    return game.chainFounded.every(function (founded, chain) {
+      return !founded || chains.indexOf(chain) >= 0 || game.chainSize[chain] >= SAFE_SIZE;
+    });
+  };
+
+  AI.prototype._endgameTriggerPenalty = function (game, p, tile, res) {
+    var unlocksEnd = this._placementMayUnlockEnd(game, tile, res);
+    // 单机扩张的结算可精确预测。落子带来的升值可能当场改变领先者。
+    if ((!this.hiddenHands || this.difficulty === 'hard') && (unlocksEnd || game.canDeclareEnd()) &&
+        (res.type === 'grow' || res.type === 'lonely')) {
+      var sim = this._cloneGame(game);
+      sim.playTile(tile);
+      if (sim.canDeclareEnd()) {
+        var buys = this.difficulty === 'hard' ? this._bestBuysForEndgame(sim, sim.players[p.index]) : null;
+        var margin = this._settlementMargin(this._finalCashAtEnd(sim, buys), p.index);
+        if (margin > 0) return 900;
+        return unlocksEnd ? -400 : 0;
+      }
     }
-    // 领先时我可抢先宣布锁定胜局；落后时此牌等于给对手递刀，重罚
+    if (!unlocksEnd) return 0;
+    var myWorth = estimateNetWorth(game, p.index);
+    var leading = game.players.every(function (opponent) {
+      return opponent.index === p.index || estimateNetWorth(game, opponent.index) < myWorth;
+    });
     return leading ? 30 : -400;
   };
 
-  // 2-ply 前瞻：真实模拟我方完整回合，再真实落子对手最优响应，
-  // 用同一评估函数比较最终局面（minimax 思想）。
-  // 返回与启发式分数同量纲的净收益（美元增量÷40），无有效候选时返回 null
-  AI.prototype._twoPlyLookahead = function (game, p, candidates, phase) {
-    var baseline = this._evaluateState(game, p.index);
+  // 用完整回合推演评估与领先对手的差距，保留启发式对流动性和布局的判断。
+  AI.prototype._twoPlyLookahead = function (game, p, candidates) {
     // 取启发式 top 候选（性能控制；困难难度多看一个）
     var sorted = candidates.slice().sort(function (a, b) { return b.score - a.score; });
     var topN = this.features.lookahead >= 2 ? 4 : 3;
@@ -772,18 +752,9 @@
       var sim = this._simulateMyFullTurn(game, cand.tile);
       if (!sim) continue; // 模拟失败则保留 1-ply 启发式结果
 
-      var myFinal;
-      if (sim.gameOver) {
-        myFinal = this._evaluateState(sim, p.index);
-      } else {
-        // 对手真实最优响应：落子对手最佳牌并走完整回合，再评估局面
-        var afterOpp = this._simulateOpponentBestResponse(sim, p.index);
-        myFinal = this._evaluateState(afterOpp, p.index);
-      }
-
-      // 与启发式分数同量纲：美元增量 ÷ 40
-      var netGain = (myFinal - baseline) / 40;
-      if (netGain > bestEval) { bestEval = netGain; bestTile = cand.tile; }
+      var afterOpp = sim.gameOver ? sim : this._simulateOpponentBestResponse(sim, p.index);
+      var score = this._evaluatePosition(afterOpp, p.index) + cand.score * 20;
+      if (score > bestEval) { bestEval = score; bestTile = cand.tile; }
     }
 
     return bestTile;
@@ -795,14 +766,14 @@
     if (simGame.phase !== 'playTile') return simGame;
     var oppIdx = simGame.currentPlayer;
     var p = simGame.players[oppIdx];
-    if (p.hand.length === 0) return simGame;
+    if (oppIdx === myIdx || p.hand.length === 0) return simGame;
     if (!simGame.hasPlayableTile(oppIdx)) {
-      // 无牌可打：模拟跳过放牌（死牌在 _endTurn 由引擎自动弃掉）
+      // 无牌可打：开局重抽已由引擎做过，这里只模拟跳过放牌
       var g2 = this._cloneGame(simGame);
       g2._sim = true;
       try {
         g2.skipPlay();
-        if (g2.phase === 'buyStock') this._simBuyPhase(g2);
+        if (g2.phase === 'buyStock') this.playBuyPhase(g2);
       } catch (e) { return simGame; }
       return g2;
     }
@@ -825,21 +796,26 @@
     return g || simGame;
   };
 
-  // 模拟中的买股阶段收尾（宣布结束/买股/跳过）
-  AI.prototype._simBuyPhase = function (g) {
-    var buyDec = this.decideBuy(g);
-    if (buyDec.action === 'declareEnd') {
-      g.declareEnd();
-    } else if (buyDec.action === 'buyStock') {
-      var total = buyDec.shares.reduce(function (a, b) { return a + b; }, 0);
-      if (total > 0) g.buyStock(buyDec.shares); else g.skipBuy();
+  // 单机、联机与推演共用买股与宣布结算的顺序。
+  AI.prototype.playBuyPhase = function (game) {
+    var decision = this.decideBuy(game);
+    if (decision.action === 'declareEnd') game.declareEnd({ keepBuying: true });
+    if (decision.shares && decision.shares.some(function (n) { return n > 0; })) {
+      game.buyStock(decision.shares);
+    } else {
+      game.skipBuy();
     }
   };
+
+  function settleWithoutDrawing() {
+    if (this.endAfterTurn) this._endGame();
+  }
 
   // 模拟我方完整回合（出牌+买股）；_sim 标记跳过评估中的威胁计算以控开销
   AI.prototype._simulateMyFullTurn = function (game, tile) {
     var g = this._cloneGame(game);
     g._sim = true;
+    if (this.hiddenHands) g._endTurn = this.difficulty === 'hard' ? settleWithoutDrawing : function () {};
     try {
       var res = g.playTile(tile);
       // 处理建连锁
@@ -861,7 +837,7 @@
       }
       // 买股阶段
       if (g.phase === 'buyStock') {
-        this._simBuyPhase(g);
+        this.playBuyPhase(g);
       }
       return g;
     } catch (e) {
@@ -1030,7 +1006,7 @@
     // 对手基线（取最强的对手作为参照）
     var oppBaselines = [];
     for (var opp = 0; opp < game.playerCount; opp++) {
-      if (opp !== p.index) oppBaselines.push({ idx: opp, val: this._evaluateState(game, opp) });
+      if (opp !== p.index) oppBaselines.push({ idx: opp, val: this._evaluateState(game, opp, this.hiddenHands) });
     }
     var bestScore = -Infinity;
 
@@ -1048,7 +1024,7 @@
       // 评估对手的收益：取最大对手增益
       var maxOppDelta = -Infinity;
       for (var j = 0; j < oppBaselines.length; j++) {
-        var oppAfter = this._evaluateState(sim, oppBaselines[j].idx);
+        var oppAfter = this._evaluateState(sim, oppBaselines[j].idx, this.hiddenHands);
         var oppDelta = oppAfter - oppBaselines[j].val;
         if (oppDelta > maxOppDelta) maxOppDelta = oppDelta;
       }
@@ -1539,6 +1515,10 @@
   AI.prototype.scoreFound = function (game, p, tile, phase) {
     var score = 0;
     var clusterSize = this._countAdjacentNeutrals(game, tile) + 1;
+    if (!game.hasOpenChain()) {
+      // 不能开公司，只是把独立地块连成一片，方便以后有总部时再成立
+      return clusterSize;
+    }
     var vulnerable = this._isNewChainVulnerable(game, tile, clusterSize);
 
     var bestFoundValue = -Infinity;
@@ -1805,8 +1785,8 @@
       // 模拟已包含：股价变化、奖金发放（_payBonus→cash）、换股/卖股收益
       var sim = this._simulateMergeFromAcquirer(game, pm.tileId, c, pm.allChains);
       if (sim) {
-        var after = this._evaluateState(sim, p.index);
-        var baseline = this._evaluateState(game, p.index);
+        var after = this._evaluatePosition(sim, p.index);
+        var baseline = this._evaluatePosition(game, p.index);
         // ÷40 与启发式量纲对齐（与 scoreMergeBySimulation 同折算系数）
         score += (after - baseline) / 40;
       } else {
@@ -1844,6 +1824,7 @@
   AI.prototype._simulateMergeFromAcquirer = function (game, tile, acquirer, allChains) {
     var g = this._cloneGame(game);
     g._sim = true;
+    if (this.hiddenHands) g._endTurn = this.difficulty === 'hard' ? settleWithoutDrawing : function () {};
     // 此时 game 已在 chooseAcquirer 阶段，clone 后 playTile 已执行过
     // 我们需要从 chooseAcquirer 阶段开始模拟
     try {
@@ -1869,7 +1850,7 @@
     }
     // 买股阶段：与 _simulateMerge 保持一致，含买股以准确评估合并后局面
     if (g.phase === 'buyStock') {
-      this._simBuyPhase(g);
+      this.playBuyPhase(g);
     }
     return g;
   };
@@ -2055,7 +2036,49 @@
       hold = 0;
     }
 
-    return { action: 'resolveHolder', hold: hold, trade: trade, sell: sell };
+    var disposition = { action: 'resolveHolder', hold: hold, trade: trade, sell: sell };
+    if (this.difficulty === 'hard' && game.mode === 'classic' && game.playerCount === 3 && !game._sim) {
+      return this._retainForRefounding(game, disposition);
+    }
+    return disposition;
+  };
+
+  AI.prototype._retainForRefounding = function (game, disposition) {
+    if (disposition.sell < 2 || game.tiles.length <= 12) return disposition;
+    const { currentHolder, currentVictim, currentVictimPrice } = game.pendingMerge;
+    const holder = game.players[currentHolder];
+    const rivalShares = Math.max(...game.players.filter(p => p !== holder).map(p => p.shares[currentVictim]));
+    if (Math.max(2, rivalShares + 1) > disposition.hold + disposition.sell) return disposition;
+
+    const forecast = this._cloneGame(game);
+    forecast._sim = true;
+    forecast.resolveHolder(disposition);
+    while (forecast.phase === 'resolveHolder') forecast.resolveHolder(this.decideHolder(forecast));
+    if (forecast.canDeclareEnd() || !forecast.hasOpenChain()) return disposition;
+
+    const nextFounder = forecast.players[currentHolder];
+    const foundingTiles = nextFounder.hand.filter(tile => forecast.analyzeTile(tile).type === 'found');
+    if (!foundingTiles.length) return disposition;
+    const turnDistance = (currentHolder - forecast.currentPlayer + game.playerCount) % game.playerCount || game.playerCount;
+    const founderShare = forecast.bankShares[currentVictim] > 0 ? 1 : 0;
+    const target = Math.max(2, rivalShares + 1 - (turnDistance === 1 ? founderShare : 0));
+    const keep = target - disposition.hold;
+    const newCash = holder.cash + (disposition.sell - keep) * currentVictimPrice;
+    const size = Math.min(...foundingTiles.map(tile => 1 + this._countAdjacentNeutrals(forecast, tile)));
+    const tier = CHAINS[currentVictim].tier;
+    const price = E.stockPrice(tier, size);
+    if (keep <= 0 || newCash < MAX_BUY * price) return disposition;
+
+    const followUp = foundingTiles.some(tile => nextFounder.hand.some(other => other !== tile &&
+      this._tilesConnected(forecast, tile, other)));
+    const projectedRivalShares = Math.max(...forecast.players.filter(p => p !== nextFounder).map(p => p.shares[currentVictim]));
+    const rankBuffer = Math.min(MAX_BUY, Math.floor(newCash / price) - 1);
+    const defensible = target + founderShare > projectedRivalShares + rankBuffer;
+    const cost = keep * currentVictimPrice;
+    const value = keep * price + E.bonusFor(tier, size, game.mode)[0];
+    if (turnDistance >= game.playerCount && !followUp && cost > 2 * price) return disposition;
+    if (!defensible && !followUp && cost > value * 0.55) return disposition;
+    return { ...disposition, hold: target, sell: disposition.sell - keep };
   };
 
   // ---------- 买股（组合优化） ----------
@@ -2064,8 +2087,14 @@
     var p = game.players[game.currentPlayer];
     var phase = getGamePhase(game);
 
-    // 终局判断
+    if (game.endAfterTurn) return { action: 'buyStock', shares: this._bestBuysForEndgame(game, p) };
+
     if (game.canDeclareEnd()) {
+      if (this.difficulty === 'hard') {
+        var finalBuys = this._bestBuysForEndgame(game, p);
+        var margin = this._settlementMargin(this._finalCashAtEnd(game, finalBuys), p.index);
+        return { action: margin > 0 ? 'declareEnd' : 'buyStock', shares: finalBuys };
+      }
       if (this._shouldDeclareEnd(game, p)) return { action: 'declareEnd' };
     }
 
@@ -2114,6 +2143,9 @@
 
     // 组合优化：枚举 top 候选的组合
     var bestCombination = this._optimizeBuys(candidates, availableBudget, p, game);
+    if (this.difficulty === 'hard' && game.mode === 'classic' && game.playerCount === 3 && !game._sim) {
+      bestCombination = this._adjustBuyLiquidity(game, p, candidates, availableBudget, bestCombination);
+    }
 
     if (bestCombination) {
       for (var i = 0; i < bestCombination.length; i++) {
@@ -2122,6 +2154,65 @@
     }
 
     return { action: 'buyStock', shares: buys };
+  };
+
+  // Estimate the next useful investment from the board and our own hand.
+  AI.prototype._nextTurnInvestment = function (game, player, candidates) {
+    var reserve = 0;
+    for (const tile of player.hand) {
+      const { type, growChain, mergeChains } = game.analyzeTile(tile);
+      if (type === 'merge' && game.isPlayable(tile)) {
+        const largest = Math.max(...mergeChains.map(c => game.chainSize[c]));
+        const payouts = game.players.map(() => 0);
+        // Only count bonuses from chains that will be absorbed regardless of who survives.
+        for (const chain of mergeChains.filter(c => game.chainSize[c] < largest)) {
+          const bonus = E.bonusFor(CHAINS[chain].tier, game.chainSize[chain], game.mode);
+          for (const payment of E.bonusPayments(game.players.map(p => p.shares[chain]), bonus, game.mode)) {
+            for (const holder of payment.holders) payouts[holder.idx] += payment.each;
+          }
+        }
+        if (payouts[player.index] >= 1800 && payouts[player.index] === Math.max(...payouts)) {
+          return { reserve: 0, mergerCash: true };
+        }
+      }
+      if (type === 'found' && game.hasOpenChain()) {
+        const tiers = CHAINS.filter((_, c) => !game.chainFounded[c]).map(chain => chain.tier);
+        reserve = Math.max(reserve, 2 * E.stockPrice(Math.max(...tiers), 2));
+      }
+      if (type === 'grow') {
+        const candidate = candidates.find(c => c.c === growChain);
+        if (!candidate || candidate.size >= SAFE_SIZE) continue;
+        const needed = this._nextMajorityThreshold(game, player, growChain);
+        if (needed > 0 && needed <= 2 && game.bankShares[growChain] >= needed) {
+          reserve = Math.max(reserve, needed * E.stockPrice(candidate.tier, candidate.size + 1));
+        }
+      }
+    }
+    return { reserve, mergerCash: false };
+  };
+
+  AI.prototype._adjustBuyLiquidity = function (game, player, candidates, budget, baseline) {
+    if (!baseline || game.tiles.length <= 12 || player.cash >= 4000) return baseline;
+    const remainder = player.cash - baseline.reduce((spent, buy) => spent + buy.n * buy.price, 0);
+    if (remainder >= 1000) return baseline;
+
+    const next = this._nextTurnInvestment(game, player, candidates);
+    if (next.mergerCash) {
+      if (budget === player.cash) return baseline;
+      const affordable = candidates.map(c => ({
+        ...c, maxBuy: Math.min(MAX_BUY, game.bankShares[c.c], Math.floor(player.cash / c.price))
+      }));
+      return this._optimizeBuys(affordable, player.cash, player, game);
+    }
+    if (next.reserve <= remainder) return baseline;
+    const adjusted = this._optimizeBuys(candidates, player.cash - next.reserve, player, game);
+    if (!adjusted) return baseline;
+    for (const buy of baseline) {
+      const kept = adjusted.find(order => order.c === buy.c)?.n || 0;
+      const needed = this._nextMajorityThreshold(game, player, buy.c);
+      if (kept < buy.n && (game.chainSize[buy.c] < 8 || (needed <= buy.n && needed > kept))) return baseline;
+    }
+    return adjusted;
   };
 
   // 组合优化买股
@@ -2528,15 +2619,6 @@
   // 精确终局判断：领先即宣布锁定胜局，落后不宣布争取翻盘
   // 净资产比较已含大股东奖金期望（estimateNetWorth），避免误判领先/落后
   AI.prototype._shouldDeclareEnd = function (game, p) {
-    var myWorth = estimateNetWorth(game, p.index);
-    var othersMax = 0;
-    for (var i = 0; i < game.playerCount; i++) {
-      if (i !== p.index) {
-        var w = estimateNetWorth(game, i);
-        if (w > othersMax) othersMax = w;
-      }
-    }
-
     // 全连锁达41格：游戏已无悬念
     var allEnd = true;
     for (var ce = 0; ce < CHAIN_COUNT; ce++) {
@@ -2544,15 +2626,8 @@
     }
     if (allEnd) return true;
 
-    // 领先时我可抢先宣布锁定胜局；以精确结算为准（净资产期望可能因并列/分红规则失真）
-    if (myWorth > othersMax) {
-      return this._simulateEndRank(game, p.index, null) === 0;
-    }
-
-    // 我落后：不宣布，继续游戏寻找翻盘机会。
-    // 注：自己不宣布并不能阻止对手在其回合宣布，因此"拖延"无效；
-    // 落后的正确策略是利用后续回合买入争奖金/反超排名
-    return false;
+    // 以真实结算差额判断能否锁定胜局。
+    return this._settlementMargin(this._finalCashAtEnd(game, null), p.index) > 0;
   };
 
   // 终局感知买入模式：对手下回合可能宣布结束时，买入目标从"中期启发式"切换为"终局结算最大化"
@@ -2563,127 +2638,84 @@
     return this._opponentCanDeclareNextTurn(game, playerIdx);
   };
 
-  // 终局前精确优化买入组合：枚举组合，按"终局结算现金"取最优
-  // （终局时持股按股价全额变现，买入本身不改变净资产，价值全部来自改变奖金分配）
+  // Precompute each chain's change in dividends, then compare every legal basket.
+  // Purchases recover their price at settlement, so only the bonus changes net worth.
   AI.prototype._bestBuysForEndgame = function (game, p) {
+    var self = this;
+    var cash = this._finalCashAtEnd(game, null);
     var buys = new Array(CHAIN_COUNT).fill(0);
-    try {
-      var budget = p.cash;
-      var candidates = [];
-      for (var c = 0; c < CHAIN_COUNT; c++) {
-        if (!game.chainFounded[c] || game.bankShares[c] <= 0) continue;
-        var price = E.stockPrice(CHAINS[c].tier, game.chainSize[c]);
-        if (price <= 0) continue;
-        candidates.push({ c: c, price: price, maxBuy: Math.min(3, game.bankShares[c], Math.floor(budget / price)) });
+    var best = buys.slice();
+    var bestMargin = this._settlementMargin(cash, p.index);
+    var candidates = [];
+    for (var c = 0; c < CHAIN_COUNT; c++) {
+      if (!game.chainFounded[c] || game.bankShares[c] <= 0) continue;
+      var price = E.stockPrice(CHAINS[c].tier, game.chainSize[c]);
+      var limit = Math.min(MAX_BUY, game.bankShares[c], Math.floor(p.cash / price));
+      if (limit === 0) continue;
+      var baseline = this._settlementBonus(game, c, 0);
+      var changes = [null];
+      for (var n = 1; n <= limit; n++) {
+        changes.push(this._settlementBonus(game, c, n).map(function (amount, idx) {
+          return amount - baseline[idx];
+        }));
       }
-      if (candidates.length === 0) return buys;
-      // 高价股对奖金分配影响大，优先枚举；top5 控制组合爆炸
-      candidates.sort(function (a, b) { return b.price - a.price; });
-      var top = candidates.slice(0, 5);
-      var bestFinal = this._finalCashAtEnd(game, null)[p.index];
-      var bestCombo = null;
-      var self = this;
-
-      function evalCombo(current) {
-        var comboBuys = new Array(CHAIN_COUNT).fill(0);
-        for (var i = 0; i < current.length; i++) comboBuys[current[i].c] += current[i].n;
-        var final = self._finalCashAtEnd(game, comboBuys)[p.index];
-        if (final > bestFinal) { bestFinal = final; bestCombo = comboBuys; }
-      }
-      function dfs(idx, remaining, count, current) {
-        if (idx === top.length || count === 3) { evalCombo(current); return; }
-        var cand = top[idx];
-        dfs(idx + 1, remaining, count, current);
-        for (var n = 1; n <= cand.maxBuy && n <= 3 - count; n++) {
-          var cost = n * cand.price;
-          if (cost > remaining) break;
-          current.push({ c: cand.c, n: n });
-          dfs(idx + 1, remaining - cost, count + n, current);
-          current.pop();
+      candidates.push({ chain: c, price: price, changes: changes });
+    }
+    function search(start, budget, count) {
+      for (var i = start; i < candidates.length; i++) {
+        var cand = candidates[i];
+        for (var n = 1; n < cand.changes.length && n <= count && n * cand.price <= budget; n++) {
+          var delta = cand.changes[n];
+          for (var idx = 0; idx < cash.length; idx++) cash[idx] += delta[idx];
+          buys[cand.chain] = n;
+          var margin = self._settlementMargin(cash, p.index);
+          if (margin > bestMargin) {
+            bestMargin = margin;
+            best = buys.slice();
+          }
+          if (n < count) search(i + 1, budget - n * cand.price, count - n);
+          buys[cand.chain] = 0;
+          for (var idx = 0; idx < cash.length; idx++) cash[idx] -= delta[idx];
         }
       }
-      dfs(0, budget, 0, []);
-      if (bestCombo) buys = bestCombo;
-    } catch (e) { /* 保留全 0 */ }
-    return buys;
+    }
+    search(0, p.cash, MAX_BUY);
+    return best;
   };
 
-  // 计算立即终局结算后每位玩家的最终现金（buys 为本回合先执行的买入，可选）
-  AI.prototype._finalCashAtEnd = function (game, buys) {
-    var g = this._cloneGame(game);
-    // 先应用本回合买入（现金减少、持股增加，影响奖金分配与变现）
-    if (buys) {
-      for (var cb = 0; cb < CHAIN_COUNT; cb++) {
-        var n = buys[cb] || 0;
-        if (n > 0 && g.chainFounded[cb] && g.bankShares[cb] >= n) {
-          var cost = n * E.stockPrice(CHAINS[cb].tier, g.chainSize[cb]);
-          // 注：buys 只影响当前玩家，但为保持通用性按持仓检查现金时需用调用者索引；
-          // 这里只允许买入合法且由调用方保证现金充足（_bestBuysForEndgame 已按预算枚举）
-          g.players[g.currentPlayer].shares[cb] += n;
-          g.bankShares[cb] -= n;
-          g.players[g.currentPlayer].cash -= cost;
-        }
-      }
+  AI.prototype._settlementMargin = function (cash, playerIdx) {
+    var rival = -Infinity;
+    for (var i = 0; i < cash.length; i++) {
+      if (i !== playerIdx) rival = Math.max(rival, cash[i]);
     }
-    // 计算每家连锁的奖金和股价变现
-    var finalCash = [];
-    for (var pi = 0; pi < g.playerCount; pi++) {
-      finalCash.push(g.players[pi].cash);
-    }
-    for (var c = 0; c < CHAIN_COUNT; c++) {
-      if (!g.chainFounded[c]) continue;
-      var size = g.chainSize[c];
-      var tier = CHAINS[c].tier;
-      var price = E.stockPrice(tier, size);
-      var bonus = E.bonusFor(tier, size, game.mode);
+    return cash[playerIdx] - rival;
+  };
 
-      // 计算每位玩家的奖金
-      var holders = [];
-      for (var i = 0; i < g.playerCount; i++) {
-        if (g.players[i].shares[c] > 0) {
-          holders.push({ idx: i, n: g.players[i].shares[c] });
-        }
-      }
-      holders.sort(function (a, b) { return b.n - a.n; });
-      if (holders.length > 0) {
-        // 按持股数分组，与 engine._payBonus 等价的多层分红算法
-        var groups = [];
-        var hi = 0;
-        while (hi < holders.length) {
-          var hn = holders[hi].n;
-          var hg = [];
-          while (hi < holders.length && holders[hi].n === hn) { hg.push(holders[hi]); hi++; }
-          groups.push(hg);
-        }
-        var tiers = (game.mode === 'tycoon') ? 3 : 2;
-        // 大亨模式特例1：仅 2 位股东时，忽略第三大股东红利（仅发两档）
-        if (game.mode === 'tycoon' && holders.length === 2) tiers = 2;
-        // 大亨模式特例2：唯一股东获得第一+第三档（跳过第二档）
-        if (game.mode === 'tycoon' && groups.length === 1 && groups[0].length === 1) {
-          var soleAmount = bonus[0] + bonus[2];
-          finalCash[groups[0][0].idx] += soleAmount;
-        } else {
-          var tierIdx = 0;
-          for (var gi = 0; gi < groups.length && tierIdx < tiers; gi++) {
-            var grp = groups[gi];
-            var slots = Math.min(grp.length, tiers - tierIdx);
-            var amt = 0;
-            for (var si = 0; si < slots; si++) amt += bonus[tierIdx + si];
-            tierIdx += slots;
-            if (gi === groups.length - 1) {
-              while (tierIdx < tiers) { amt += bonus[tierIdx]; tierIdx++; }
-            }
-            var eachAmt = grp.length > 1 ? Math.ceil(amt / grp.length / 100) * 100 : amt;
-            grp.forEach(function (h) { finalCash[h.idx] += eachAmt; });
-          }
-        }
-      }
-      // 变现股票
-      for (var j = 0; j < g.playerCount; j++) {
-        finalCash[j] += g.players[j].shares[c] * price;
+  AI.prototype._settlementBonus = function (game, chain, buyCount) {
+    var shares = game.players.map(function (player) {
+      return player.shares[chain] + (player.index === game.currentPlayer ? buyCount : 0);
+    });
+    var bonuses = new Array(game.playerCount).fill(0);
+    var rates = E.bonusFor(CHAINS[chain].tier, game.chainSize[chain], game.mode);
+    E.bonusPayments(shares, rates, game.mode).forEach(function (payment) {
+      payment.holders.forEach(function (holder) { bonuses[holder.idx] = payment.each; });
+    });
+    return bonuses;
+  };
+
+  // Settle shares and bonuses exactly as the game engine does.
+  AI.prototype._finalCashAtEnd = function (game, buys) {
+    var cash = game.players.map(function (player) { return player.cash; });
+    for (var c = 0; c < CHAIN_COUNT; c++) {
+      if (!game.chainFounded[c]) continue;
+      var n = buys ? buys[c] || 0 : 0;
+      var bonus = this._settlementBonus(game, c, n);
+      var price = E.stockPrice(CHAINS[c].tier, game.chainSize[c]);
+      for (var i = 0; i < game.playerCount; i++) {
+        cash[i] += game.players[i].shares[c] * price + bonus[i];
       }
     }
-    return finalCash;
+    return cash;
   };
 
   // 模拟立即结束游戏后我的排名；buys 为本回合先执行的买入（可选）
@@ -2711,49 +2743,9 @@
       if (opp === playerIdx) continue;
       var op = game.players[opp];
 
-      // 检查对手能否通过出牌让某连锁达到 END_SIZE
       for (var i = 0; i < op.hand.length; i++) {
-        var t = op.hand[i];
-        if (!game.isPlayable(t)) continue;
-        var res = game.analyzeTile(t);
-
-        // 通过扩张让某连锁达 41
-        if (res.type === 'grow') {
-          var chain = res.growChain;
-          var curSize = game.chainSize[chain];
-          var neutralAbsorbed = this._countAdjacentNeutrals(game, t);
-          var newSize = curSize + 1 + neutralAbsorbed;
-          if (newSize >= END_SIZE) return true;
-        }
-
-        // 通过合并让吞并方达 41
-        if (res.type === 'merge') {
-          var sizes = res.mergeChains.map(function (c) { return game.chainSize[c]; });
-          var maxSize = Math.max.apply(null, sizes);
-          // 吞并方可在所有并列最大的连锁中任选，合并后规模 = 最大者 + 所有较小者 + 1
-          var totalSize = maxSize;
-          for (var j = 0; j < res.mergeChains.length; j++) {
-            if (game.chainSize[res.mergeChains[j]] < maxSize) {
-              totalSize += game.chainSize[res.mergeChains[j]];
-            }
-          }
-          if (totalSize + 1 >= END_SIZE) return true;
-
-          // 合并后所有现存连锁可能都安全（遍历所有可能的吞并方）
-          for (var a = 0; a < res.mergeChains.length; a++) {
-            var candidateAcq = res.mergeChains[a];
-            if (game.chainSize[candidateAcq] < maxSize) continue; // 只有并列最大者可能成为吞并方
-            var acqSizeAfter = maxSize + (totalSize - maxSize) + 1;
-            if (acqSizeAfter < SAFE_SIZE) continue;
-            var allSafeAfter = true;
-            for (var c2 = 0; c2 < CHAIN_COUNT; c2++) {
-              if (!game.chainFounded[c2]) continue;
-              if (res.mergeChains.indexOf(c2) >= 0) continue; // 合并涉及的连锁：吞并方已安全，被吞并方消失
-              if (game.chainSize[c2] < SAFE_SIZE) { allSafeAfter = false; break; }
-            }
-            if (allSafeAfter) return true;
-          }
-        }
+        var tile = op.hand[i];
+        if (game.isPlayable(tile) && this._placementMayUnlockEnd(game, tile, game.analyzeTile(tile))) return true;
       }
     }
     return false;

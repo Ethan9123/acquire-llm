@@ -14,6 +14,7 @@
 
   var ADP = global.AcquireAdapter;
   var ACT = ADP.ACT;
+  var cloudHosted = document.documentElement.dataset.hosting === 'cloudflare';
 
   var App = {
     game: null,
@@ -39,11 +40,10 @@
   // AI 难度：localStorage 记住上次选择，默认普通
   var AI_LEVEL_KEY = 'acquire-ai-level';
   var AI_LEVELS = ['easy', 'normal', 'hard'];
-  var AI_LEVEL_LABEL = { easy: '简单', normal: '普通', hard: '困难' };
   var AI_LEVEL_DESC = {
-    easy: '简单：AI 只做基础判断，偶尔失误，适合新手熟悉规则',
-    normal: '普通：AI 使用完整策略，攻守均衡（默认）',
-    hard: '困难：AI 会做更深的前瞻推演，请谨慎出牌'
+    easy: 'AI 偶尔失误，适合第一次上手。',
+    normal: 'AI 兼顾扩张与投资，攻守均衡。',
+    hard: 'AI 更重视落子推演和终局收益。'
   };
   function readAILevel() {
     try {
@@ -81,10 +81,8 @@
     clock: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>'
   };
 
-  // 横版棋盘媒体查询（12列×9行）：桌面宽屏，以及「触屏 + 横屏 + 高度很矮」的手机。
-  // 后者宽度上够到平板档位，但竖版 9×12 棋盘在 390px 高度里放不下，横版才能看全。
-  // 必须与 style.css 里移动端断点的第二个条件保持一致。
-  var LANDSCAPE_MQ = '(min-width: 1041px), (pointer: coarse) and (orientation: landscape) and (max-height: 620px)';
+  // 与 CSS 中的桌面及横屏手机布局同步。
+  var LANDSCAPE_MQ = '(min-width: 960px), (min-width: 600px) and (orientation: landscape) and (max-height: 620px)';
   var landscapeMQ = global.matchMedia
     ? global.matchMedia(LANDSCAPE_MQ)
     : { matches: false, addEventListener: function () {} };
@@ -98,11 +96,7 @@
     return '<span class="icon' + (cls ? ' ' + cls : '') + '">' + svg + '</span>';
   }
 
-  function iconEl(name, cls) {
-    var span = el('span', 'icon' + (cls ? ' ' + cls : ''));
-    span.innerHTML = ICONS[name] || '';
-    return span;
-  }
+  App.icon = icon;
 
   // ---------- 工具 ----------
   function $(id) { return document.getElementById(id); }
@@ -149,7 +143,9 @@
     if (App.adapter) App.adapter.destroy();
     App.adapter = new ADP.LocalAdapter({ playerCount: playerCount, mode: mode, aiDifficulty: aiLevel });
     App.adapter.onState(App.setState);
-    $('modal-overlay').classList.add('hidden');
+    closeModal();
+    $('home').hidden = true;
+    $('app').hidden = false;
     App.adapter.start();
   };
 
@@ -165,13 +161,16 @@
     if (App.adapter) App.adapter.destroy();
     App.adapter = new ADP.OnlineAdapter({ net: net, yourSeat: yourSeat });
     App.adapter.onState(App.setState);
-    $('modal-overlay').classList.add('hidden');
+    closeModal();
+    $('home').hidden = true;
+    $('app').hidden = false;
     App.adapter.start();
     return App.adapter;
   };
 
   // 适配器回调：收到新状态后渲染 + 触发弹窗
   App.setState = function (game) {
+    if (game.phase !== 'buyStock' || game.currentPlayer !== App.yourSeat) App.buyQty = null;
     App.game = game;
     App.render();
     if (game.gameOver) {
@@ -189,7 +188,7 @@
       else if (phase === 'chooseAcquirer') App.showAcquirerModal();
       else if (phase === 'resolveHolder') App.showHolderModal();
       // 首次达41格：提醒可宣布结束（每局只弹一次）
-      else if (phase === 'buyStock' && !App.end41Shown && hasChainReached41(game)) {
+      else if (phase === 'buyStock' && !game.endAfterTurn && !App.end41Shown && hasChainReached41(game)) {
         App.end41Shown = true;
         App.showEndOffer41Modal();
       }
@@ -218,6 +217,10 @@
 
   // ---------- 渲染 ----------
   App.render = function () {
+    if (App.selectedTile && App.game && App.game.players[App.yourSeat] &&
+        App.game.players[App.yourSeat].hand.indexOf(App.selectedTile) < 0) {
+      App.selectedTile = null;
+    }
     App.renderStatus();
     App.renderBoard();
     App.renderChains();
@@ -225,54 +228,20 @@
     App.renderHand();
     App.renderActions();
     App.renderLog();
-    syncMobileMetrics();
+    $('wallet').textContent = money(App.game.players[App.yourSeat].cash);
+    $('tiles-left').textContent = '牌堆剩余 ' + App.game.tiles.length + ' 张';
   };
-
-  // ---------- 移动端外壳度量 ----------
-  // 棋盘要按「视口 - 顶栏 - 底栏 - 折叠面板」的可用高度缩放，而顶栏会随按钮换行、
-  // 底栏会随阶段（买股/处置）变高，纯 CSS 拿不到这些实测值，故同步为 CSS 变量供
-  // style.css 计算；桌面不引用这些变量，多算一次无副作用。
-  var metricsFrame = 0;
-  function syncMobileMetrics() {
-    if (metricsFrame || !document.documentElement.style.setProperty) return;
-    var run = function () {
-      metricsFrame = 0;
-      var root = document.documentElement;
-      var topbar = $('topbar'), dock = $('bottom-bar');
-      var topH = topbar ? topbar.offsetHeight : 0;
-      var dockH = dock ? dock.offsetHeight : 0;
-      // 只计入折叠态高度（标题行 + 间距）：面板展开时交给页面滚动，不把棋盘挤没
-      var panelsH = 0;
-      ['chains-panel', 'players-panel', 'log-panel'].forEach(function (id) {
-        var p = $(id);
-        if (!p) return;
-        var h2 = p.querySelector('h2');
-        panelsH += (h2 ? h2.offsetHeight : 36) + 8;
-      });
-      var vh = global.innerHeight || root.clientHeight;
-      root.style.setProperty('--topbar-h', topH + 'px');
-      root.style.setProperty('--dock-h', dockH + 'px');
-      // 28 = #board-wrap 上下内边距 + 与面板的间隙
-      root.style.setProperty('--board-avail-h', Math.max(320, vh - topH - dockH - panelsH - 28) + 'px');
-    };
-    // jsdom / 老环境可能没有 rAF，退回到宏任务，不能因此抛错阻断渲染
-    if (typeof global.requestAnimationFrame === 'function') {
-      metricsFrame = global.requestAnimationFrame(run);
-    } else {
-      metricsFrame = setTimeout(run, 0);
-    }
-  }
 
   // 顶栏次要入口（股价表 / 更新日志）在窄屏只留图标，文字包在 .btn-label 里由 CSS 隐藏
   function topBtn(id, iconName, label, iconOnly) {
     return '<button class="secondary' + (iconOnly ? ' icon-only' : '') + '" id="' + id + '"' +
-           (iconOnly ? ' title="' + label + '" aria-label="' + label + '"' : '') + '>' +
+            ' title="' + label + '" aria-label="' + label + '"' + '>' +
            icon(iconName) + '<span class="btn-label">' + label + '</span></button>';
   }
 
   App.renderStatus = function () {
     var g = App.game;
-    var p = g.players[g.currentPlayer];
+    var p = g.players[App.currentActor()];
     var phaseText = {
       playTile: '放牌阶段',
       chooseFound: '选择成立连锁',
@@ -281,19 +250,19 @@
       buyStock: '买股阶段',
       gameOver: '游戏结束'
     }[g.phase] || g.phase;
-    var canEnd = g.phase === 'buyStock' && App.isLocalTurn() && g.canDeclareEnd();
+    var canEnd = g.phase === 'buyStock' && App.isLocalTurn() && g.canDeclareEnd() && !g.endAfterTurn;
     var modeTag = (g.mode === 'tycoon') ? ' <span class="mode-tag">大亨模式</span>' : '';
-    var html = (g.gameOver ? '游戏结束' : '当前：<b class="status-player">' + p.name + '</b>') +
+    var html = (g.gameOver ? '游戏结束' : '<b class="status-player">' + (App.isLocalTurn() ? '轮到你了' : escapeHtmlInline(p.name)) + '</b>') +
                modeTag +
                ' <span class="phase-tag">' + icon('play') + phaseText + '</span>';
-    if (canEnd) {
-      html += ' <span class="end-hint">' + icon('alert') + '已满足结束条件，可宣布结束</span>';
+    if (g.endAfterTurn && g.phase === 'buyStock' && App.isLocalTurn()) {
+      html += ' <span class="end-hint">买股后结算</span>';
     }
     // 联机：有真人掉线时直说，否则其他人只会觉得“对方怎么不动了”
-    var offlineNames = App.offlinePlayers().map(function (x) { return x.name; });
+    var offlineNames = App.offlinePlayers().map(function (x) { return escapeHtmlInline(x.name); });
     if (!g.gameOver && offlineNames.length) {
-      html += ' <span class="offline-hint">' + icon('alert') +
-              offlineNames.join('、') + ' 已掉线，正在等待重连</span>';
+      html += ' <span class="offline-hint" title="' + offlineNames.join('、') + ' 已掉线">' +
+              icon('alert') + offlineNames.length + ' 人掉线</span>';
     }
     $('status').innerHTML = html;
 
@@ -317,7 +286,17 @@
     if (ba) ba.onclick = function () { App.abortGame(); };
     $('btn-price-table').onclick = function () { App.showPriceTable(); };
     $('btn-changelog').onclick = function () { App.showChangelog(); };
-    $('btn-restart').onclick = function () { App.showStartModal(); };
+    $('btn-restart').onclick = function () {
+      if (g.gameOver) return App.showStartModal();
+      var message = App.adapter.isOnline
+        ? '你将暂时离线，其他玩家可能需要等待。可在原浏览器通过在线联机回到房间。'
+        : '返回首页会结束当前单机对局，进度不会保存。';
+      showModal('<h3>返回首页？</h3><p>' + message + '</p><div class="modal-actions">' +
+        '<button class="secondary" id="keep-playing">继续对局</button>' +
+        '<button id="leave-game" class="danger">返回首页</button></div>');
+      $('keep-playing').onclick = closeModal;
+      $('leave-game').onclick = App.showStartModal;
+    };
   };
 
   // 当前已掉线的真人玩家（仅联机下非空）
@@ -355,17 +334,21 @@
       var div = el('div', 'cell');
       if (cell) {
         div.className = 'cell tile';
+        var face = '<span class="tile-face">';
         if (cell.chain >= 0) {
-          div.style.background = CHAINS[cell.chain].color;
-          div.innerHTML = logoHtml(cell.chain, 'cell-logo') + '<span class="cell-id">' + id + '</span>';
+          div.className += ' chained';
+          div.style.setProperty('--hotel', CHAINS[cell.chain].color);
+          face += '<span class="hotel">' + logoHtml(cell.chain, 'cell-logo') + '</span>' +
+            '<span class="cell-id">' + id + '</span>';
         } else {
           div.className += ' neutral';
-          div.textContent = id;
+          face += '<span class="tile-code">' + id + '</span>';
         }
+        div.innerHTML = face + '</span>';
         if (id === g.lastPlacedTile) div.className += ' last';
       } else {
         div.className = 'cell empty';
-        div.textContent = id;
+        div.innerHTML = '<span class="slot-id">' + id + '</span>';
         // 手牌落点提示：playable/dead 全局可见，interactable（可点击/选中）仅限自己放牌阶段
         if (handSet[id]) {
           if (g.isPlayable(id)) {
@@ -417,6 +400,7 @@
       var size = g.chainSize[c];
       var isSafe = founded && size >= E.SAFE_SIZE;
       var row = el('div', 'chain-row' + (founded ? '' : ' unfounded'));
+      row.style.setProperty('--chain', ch.color);
       row.innerHTML = logoHtml(c, 'chain-logo');
       var main = el('div', 'chain-main');
       // 标题行：名称 + 档位徽章 + 安全锁
@@ -447,14 +431,14 @@
     box.innerHTML = '';
     g.players.forEach(function (p, i) {
       var row = el('div', 'player-row');
-      if (i === g.currentPlayer) row.className += ' current';
+      if (i === App.currentActor()) row.className += ' current';
       if (i === App.yourSeat) row.className += ' you';
       var identityIcon = p.isAI ? icon('robot', 'identity-icon ai') : icon('user', 'identity-icon human');
-      var youBadge = (i === App.yourSeat) ? '<span class="you-badge">你</span>' : '';
+      var youBadge = (i === App.yourSeat && p.name !== '你') ? '<span class="you-badge">你</span>' : '';
       if (!p.isAI && p.online === false) row.className += ' offline';
       var offlineTag = (!p.isAI && p.online === false) ? '<span class="player-offline">掉线</span>' : '';
       var name = el('div', 'player-name',
-        '<span class="identity">' + identityIcon + p.name + youBadge + offlineTag + '</span><span class="player-cash">' + money(p.cash) + '</span>');
+        '<span class="identity">' + identityIcon + escapeHtmlInline(p.name) + youBadge + offlineTag + '</span><span class="player-cash">' + money(p.cash) + '</span>');
       row.appendChild(name);
       // 净资产估算 = 现金 + 已成立连锁的持股现值
       var worth = p.cash;
@@ -473,14 +457,11 @@
         for (var c2 = 0; c2 < CHAIN_COUNT; c2++) {
           if (p.shares[c2] > 0) {
             var chip = el('span', 'share-chip', logoHtml(c2, 'chip-logo') + '<span>' + p.shares[c2] + '</span>');
-            chip.style.background = CHAINS[c2].color + '2e';
-            chip.style.borderColor = CHAINS[c2].color + '99';
+            chip.style.setProperty('--share', CHAINS[c2].color);
             chip.title = CHAINS[c2].name + ' ' + p.shares[c2] + ' 股';
             shares.appendChild(chip);
           }
         }
-      } else {
-        shares.textContent = '无持仓';
       }
       row.appendChild(shares);
       box.appendChild(row);
@@ -493,19 +474,20 @@
     box.innerHTML = '';
     var human = g.players[App.yourSeat];
     var localPlay = g.phase === 'playTile' && App.isLocalTurn();
-    var sorted = human.hand.slice().sort();
+    var sorted = human.hand.slice().sort(function (a, b) {
+      return a[0].localeCompare(b[0]) || Number(a.slice(1)) - Number(b.slice(1));
+    });
     if (sorted.length === 0) { box.innerHTML = '<span class="action-hint">' + icon('info') + '无手牌</span>'; return; }
     sorted.forEach(function (t) {
-      var d = el('div', 'hand-tile', t);
+      var d = el('button', 'hand-tile', '<span class="tile-face"><span class="tile-code">' + t + '</span></span>');
+      d.disabled = !localPlay || !g.isPlayable(t);
+      d.setAttribute('aria-pressed', String(App.selectedTile === t));
       if (!g.isPlayable(t)) {
         d.className += ' dead';                 // 死牌提示全局存在
-        // 官方规则：永久死牌回合结束自动弃掉并补抽；临时死牌（建第8家连锁等）保留在手
-        d.title = g.isPermanentlyUnplayable(t)
-          ? '死牌：回合结束时自动弃掉并补抽'
-          : '暂时无法放置';
+        d.title = '这张会并掉两家安全连锁，不能放。手里还有别的可放地块时，留到回合结束移出游戏并补一张。整手都放不下，则开局整手放回牌堆重抽。';
       } else if (localPlay) {
         if (App.selectedTile === t) d.className += ' selected';
-        d.onclick = function () { App.selectTile(t); };
+        d.onclick = function () { App.selectTile(App.selectedTile === t ? null : t); };
       } else {
         d.style.cursor = 'default';             // 非自己回合：可放置但暂不可操作
       }
@@ -513,25 +495,34 @@
     });
   };
 
+  function tilePreview(g, tile) {
+    var result = g.analyzeTile(tile);
+    if (result.type === 'grow') return '扩张 ' + CHAINS[result.growChain].name;
+    if (result.type === 'merge') return '触发并购 · ' + result.mergeChains.map(function (c) { return CHAINS[c].name; }).join('、');
+    if (result.type === 'found') return g.hasOpenChain() ? '可成立新公司' : '连接独立地块';
+    return '放置独立地块';
+  }
+
   App.renderActions = function () {
     var g = App.game;
     var box = $('actions');
+    $('bottom-bar').classList.toggle('buying', !g.gameOver && g.phase === 'buyStock' && App.isLocalTurn());
     box.innerHTML = '';
     if (g.gameOver) { box.innerHTML = '<span class="action-hint">' + icon('info') + '游戏已结束</span>'; return; }
     var actor = App.currentActor();
     if (!App.isLocalTurn()) {
-      box.innerHTML = '<span class="action-hint">' + icon('robot') + g.players[actor].name + ' 思考中…</span>';
+      box.innerHTML = '<span class="action-hint">' + icon(g.players[actor].isAI ? 'robot' : 'user') + escapeHtmlInline(g.players[actor].name) + ' 思考中…</span>';
       return;
     }
     var phase = g.phase;
     if (phase === 'playTile') {
       if (g.canSkipPlay()) {
-        box.innerHTML = '<span class="action-hint">' + icon('alert') + '你的手牌均无法放置，跳过放牌（仍可买股；死牌将在回合结束自动弃掉）。</span>';
+        box.innerHTML = '<span class="action-hint">' + icon('alert') + '整手都放回牌堆换过了，仍然没有能放的地块。这一步不放牌，仍可买股。</span>';
         var sb = el('button', '', icon('play') + '跳过放牌');
         sb.onclick = function () { App.adapter.action(ACT.SKIP_PLAY); };
         box.appendChild(sb);
       } else if (App.selectedTile) {
-        var hint = el('div', 'action-hint', icon('info') + '已选中 ' + App.selectedTile + '，确认放置到此格？');
+        var hint = el('div', 'action-hint', icon('info') + '<b>' + App.selectedTile + '</b>' + tilePreview(g, App.selectedTile));
         box.appendChild(hint);
         var row = el('div', 'btn-row');
         var cancel = el('button', 'secondary', icon('x') + '取消');
@@ -542,7 +533,7 @@
         row.appendChild(confirm);
         box.appendChild(row);
       } else {
-        box.innerHTML = '<span class="action-hint">' + icon('info') + '点击手牌选择连锁牌，确认后再放置。</span>';
+        box.innerHTML = '<span class="action-hint">' + icon('info') + '选择手牌或棋盘上的高亮格，预览落子结果。</span>';
       }
     } else if (phase === 'buyStock') {
       App.renderBuyUI(box);
@@ -555,69 +546,55 @@
   App.renderBuyUI = function (box) {
     var g = App.game;
     var p = g.players[g.currentPlayer];
-    App.buyQty = new Array(CHAIN_COUNT).fill(0);
-    var hint = el('div', 'action-hint', icon('coins') + '本回合可再买最多 3 股（现金 ' + money(p.cash) + '）。');
-    box.appendChild(hint);
-    var list = el('div');
+    // 宣布结束和联机状态广播仍在同一买股回合，保留已选择的数量。
+    if (!App.buyQty) App.buyQty = new Array(CHAIN_COUNT).fill(0);
+    var list = el('div', 'buy-list');
     box.appendChild(list);
-    var totalDiv = el('div', 'buy-total', '<span>合计</span><span>' + money(0) + '</span>');
+    var totalDiv = el('div', 'buy-total');
     box.appendChild(totalDiv);
     var btnRow = el('div', 'btn-row');
     box.appendChild(btnRow);
 
-    function refresh() {
-      list.innerHTML = '';
-      var total = 0, count = 0;
-      for (var c = 0; c < CHAIN_COUNT; c++) {
-        if (!g.chainFounded[c]) continue;
-        var price = E.stockPrice(CHAINS[c].tier, g.chainSize[c]);
-        var row = el('div', 'buy-row');
-        var label = el('div', '');
-        label.innerHTML = '<span class="buy-name">' + logoHtml(c, 'btn-logo') + '<span>' + CHAINS[c].name + ' <span style="color:var(--fg-muted);font-size:11px">' + money(price) + '/股 库存' + g.bankShares[c] + '</span></span></span>';
-        row.appendChild(label);
-        var minus = el('button', 'secondary qty-btn', icon('minus'));
-        minus.setAttribute('data-qty', 'minus');
-        var qty = el('span', 'qty', String(App.buyQty[c]));
-        var plus = el('button', 'secondary qty-btn', icon('plus'));
-        plus.setAttribute('data-qty', 'plus');
-        (function (cc, pr) {
-          minus.onclick = function () {
-            if (App.buyQty[cc] > 0) { App.buyQty[cc]--; refreshTotals(); }
-          };
-          plus.onclick = function () {
-            var cnt = App.buyQty.reduce(function (a, b) { return a + b; }, 0);
-            if (cnt >= 3) return;
-            if (App.buyQty[cc] >= g.bankShares[cc]) return;
-            App.buyQty[cc]++;
-            refreshTotals();
-          };
-        })(c, price);
-        row.appendChild(minus);
-        row.appendChild(qty);
-        row.appendChild(plus);
-        list.appendChild(row);
-        total += App.buyQty[c] * price;
-        count += App.buyQty[c];
+    var orders = [];
+    g.chainFounded.forEach(function (founded, c) {
+      if (!founded) return;
+      var price = E.stockPrice(CHAINS[c].tier, g.chainSize[c]);
+      var row = el('div', 'buy-row');
+      row.appendChild(el('div', 'buy-name', logoHtml(c, 'btn-logo') +
+        '<span>' + CHAINS[c].name + '<small>' + money(price) + '/股 · 余 ' + g.bankShares[c] + '</small></span>'));
+      function stepper(delta) {
+        var btn = el('button', 'secondary qty-btn', icon(delta > 0 ? 'plus' : 'minus'));
+        btn.dataset.qty = delta > 0 ? 'plus' : 'minus';
+        btn.setAttribute('aria-label', (delta > 0 ? '增持' : '减少') + CHAINS[c].name + ' 1 股');
+        btn.onclick = function () {
+          if (btn.disabled) return;
+          App.buyQty[c] += delta;
+          refreshTotals();
+        };
+        return row.appendChild(btn);
       }
-      refreshTotals();
-    }
+      var minus = stepper(-1);
+      var qty = row.appendChild(el('span', 'qty', '0'));
+      var plus = stepper(1);
+      orders.push({ chain: c, price: price, minus: minus, plus: plus, qty: qty });
+      list.appendChild(row);
+    });
+    if (!orders.length) list.appendChild(el('div', 'action-hint', icon('info') + '还没有公司成立，本回合可跳过买股。'));
 
     function refreshTotals() {
       var total = 0, count = 0;
-      for (var c = 0; c < CHAIN_COUNT; c++) {
-        if (!g.chainFounded[c]) continue;
-        var price = E.stockPrice(CHAINS[c].tier, g.chainSize[c]);
-        total += App.buyQty[c] * price;
-        count += App.buyQty[c];
-      }
-      var rows = list.querySelectorAll('.buy-row');
-      var idx = 0;
-      for (var c2 = 0; c2 < CHAIN_COUNT; c2++) {
-        if (!g.chainFounded[c2]) continue;
-        rows[idx].querySelector('.qty').textContent = App.buyQty[c2];
-        idx++;
-      }
-      totalDiv.innerHTML = '<span>合计 (' + count + '/3 股)</span><span>' + money(total) + (total > p.cash ? ' — 现金不足' : '') + '</span>';
+      orders.forEach(function (item) {
+        count += App.buyQty[item.chain];
+        total += App.buyQty[item.chain] * item.price;
+      });
+      orders.forEach(function (item) {
+        var n = App.buyQty[item.chain];
+        item.qty.textContent = n;
+        item.minus.disabled = n === 0;
+        item.plus.disabled = count >= 3 || n >= g.bankShares[item.chain] || total + item.price > p.cash;
+      });
+      buyBtn.disabled = count === 0 || total > p.cash;
+      totalDiv.innerHTML = '<span>' + count + '/3 股 · ' + money(total) + '</span><span>余额 ' + money(p.cash - total) + '</span>';
     }
 
     var buyBtn = el('button', 'success', icon('check') + '确认购买');
@@ -655,7 +632,7 @@
       return;
     }
 
-    refresh();
+    refreshTotals();
   };
 
   // 日志分类：根据内容关键字着色（成立/吞并/奖金/买股/终局/系统）
@@ -674,7 +651,8 @@
     var box = $('log');
     box.innerHTML = '';
     g.log.slice(-30).forEach(function (line) {
-      var d = el('div', classifyLog(line), line);
+      var d = el('div', classifyLog(line));
+      d.textContent = line;
       box.appendChild(d);
     });
   };
@@ -683,7 +661,14 @@
   // 选中手牌（预放置）：高亮棋盘目标格，等待确认
   App.selectTile = function (tile) {
     App.selectedTile = tile;
-    App.render();
+    if (tile) setPanel(null);
+    // 保留手牌节点及键盘焦点，避免每次预览重建整张棋盘。
+    document.querySelectorAll('#board .interactable, #hand .hand-tile').forEach(function (item) {
+      var selected = item.textContent === tile;
+      item.classList.toggle('selected', selected);
+      if (item.tagName === 'BUTTON') item.setAttribute('aria-pressed', String(selected));
+    });
+    App.renderActions();
   };
 
   // 确认放置当前选中牌
@@ -740,7 +725,12 @@
     opts = opts || {};
     var dismissible = opts.dismissible !== false;
     var box = $('modal'), ov = $('modal-overlay');
+    if (ov.classList.contains('hidden')) App.returnFocus = document.activeElement;
+    $('app').inert = $('home').inert = true;
     box.innerHTML = html;
+    var title = box.querySelector('h3');
+    box.setAttribute('aria-label', title ? title.textContent : '对局选项');
+    if (!box.querySelector('.disp-row')) box.scrollTop = 0;
     if (dismissible && !box.querySelector('.modal-close')) {
       // 包在零高度的 sticky 条里：#modal 自身是滚动区，普通 absolute 会跟着内容滚走，
       // 长弹窗（更新日志）就只能滚到末尾才能关
@@ -751,6 +741,7 @@
     }
     ov.classList.toggle('dismissible', dismissible);
     ov.classList.remove('hidden');
+    box.focus({ preventScroll: true });
     modalOnClose = typeof opts.onClose === 'function' ? opts.onClose : null;
   }
 
@@ -758,6 +749,9 @@
     var ov = $('modal-overlay');
     ov.classList.add('hidden');
     ov.classList.remove('dismissible');
+    $('app').inert = $('home').inert = false;
+    if (App.returnFocus && App.returnFocus.isConnected) App.returnFocus.focus({ preventScroll: true });
+    App.returnFocus = null;
     modalOnClose = null;
   }
 
@@ -845,7 +839,7 @@
     function build() {
       var remain = total - usedVictim();
       var html = '<h3>' + icon('coins') + '处置 ' + CHAINS[victim].name + ' 股票</h3>';
-      html += '<p>' + holder.name + ' 持有 ' + total + ' 股 ' + CHAINS[victim].name +
+      html += '<p>' + escapeHtmlInline(holder.name) + ' 持有 ' + total + ' 股 ' + CHAINS[victim].name +
               '（被吞并时股价 ' + money(price) + '）。吞并方 ' + CHAINS[acquirer].name +
               '（当前股价 ' + money(acqPrice) + '，并购后股价 ' + money(postPrice) + '，库存 ' + acqAvail + ' 股）。</p>';
       html += '<div class="disp-row"><label>保留（持有原 ' + CHAINS[victim].name + ' 股，等重新成立时恢复价值）</label>' +
@@ -985,6 +979,14 @@
   // 版本更新记录，按版本号倒序排列（最新在上）
   var CHANGELOG = [
     {
+      version: 'v1.6.0', date: '2026-12-16',
+      items: [
+        { type: 'improve', text: '开局设置集中到首页，支持查看玩法和确认退出。' },
+        { type: 'feature', text: '选牌时预览落子结果，买股时显示剩余现金，自动限制购买数量。' },
+        { type: 'improve', text: '手机上可切换股票、玩家和记录，联机房间号支持一键复制。' }
+      ]
+    },
+    {
       version: 'v1.5.0',
       date: '2026-11-05',
       items: [
@@ -1082,7 +1084,7 @@
     }
     showModal('<h3>' + icon('alert') + '已达41格规模</h3>' +
               '<p>本局首次有连锁达到 <b>41 格</b> 规模（' + names.join('、') + '）。<br>' +
-              '按官方规则，你可以在打牌后<b>宣布结束游戏</b>并进入结算，也可以选择<b>继续游戏</b>扩大优势。</p>' +
+              '按规则书，你可以宣布结束，也可以继续玩。宣布之后仍要买完这回合的股票（也可以不买），补牌后才结算。</p>' +
               '<div class="modal-actions">' +
                 '<button class="secondary" id="end41-continue">' + icon('play') + '继续游戏</button>' +
                 '<button class="danger" id="end41-declare">' + icon('alert') + '宣布结束</button>' +
@@ -1107,8 +1109,12 @@
       reportSingleGame(g, r);
     }
     var lis = '';
+    var topCash = r.length ? r[0].cash : 0;
+    var tiedWin = r.filter(function (p) { return p.cash === topCash; }).length > 1;
     r.forEach(function (p, i) {
-      lis += '<li class="' + (i === 0 ? 'first' : '') + '"><span class="rank">第 ' + (i + 1) + ' 名 · ' + p.name + '</span><span class="amount">' + money(p.cash) + '</span></li>';
+      var win = p.cash === topCash;
+      var place = win && tiedWin ? '并列第 1 名' : ('第 ' + (i + 1) + ' 名');
+      lis += '<li class="' + (win ? 'first' : '') + '"><span class="rank">' + place + ' · ' + escapeHtmlInline(p.name) + '</span><span class="amount">' + money(p.cash) + '</span></li>';
     });
 
     var mode = (App.singleStartedAt != null) ? 'single' : 'online';
@@ -1122,7 +1128,7 @@
     var myCash = (g.players[App.yourSeat]) ? g.players[App.yourSeat].cash : 0;
 
     // 单机成绩可自愿填写昵称上榜；联机成绩已由服务端自动记录，无需也不允许再提交
-    if (global.fetch && mode === 'single') {
+    if (!cloudHosted && global.fetch && mode === 'single') {
       try {
         global.fetch('/api/leaderboard/qualify', {
           method: 'POST',
@@ -1148,7 +1154,7 @@
   App.showEndGameRanking = function (lis, context) {
     showModal('<h3>' + icon('trophy') + '游戏结束</h3><p>最终排名（总资产）：</p><ul class="end-ranking">' + lis + '</ul>' +
               '<div class="modal-actions">' +
-                '<button class="secondary" id="end-leaderboard">' + icon('table') + '查看排行榜</button>' +
+                (cloudHosted ? '' : '<button class="secondary" id="end-leaderboard">' + icon('table') + '查看排行榜</button>') +
                 '<button id="end-restart">' + icon('refresh') + '再来一局</button>' +
               '</div>',
               // 关掉 = 再来一局里的“回到开局选择”，不给玩家留一个没有出口的空白局面
@@ -1374,95 +1380,61 @@
   }
 
   // ---------- 开局选择 ----------
+  var setup = { mode: 'classic', n: 3, diff: readAILevel() };
+  function renderSetup() {
+    ['mode', 'n', 'diff'].forEach(function (key) {
+      $('home').querySelectorAll('[data-' + key + ']').forEach(function (btn) {
+        var selected = btn.dataset[key] === String(setup[key]);
+        btn.classList.toggle('active', selected);
+        btn.setAttribute('aria-pressed', String(selected));
+        btn.onclick = function () {
+          setup[key] = key === 'n' ? Number(btn.dataset.n) : btn.dataset[key];
+          renderSetup();
+        };
+      });
+    });
+    $('mode-desc').textContent = setup.mode === 'classic'
+      ? '前两大股东分红为股价的 10 倍和 5 倍。'
+      : '按大亨红利表分配奖金，最多奖励前三大股东。';
+    $('diff-desc').textContent = AI_LEVEL_DESC[setup.diff];
+    $('btn-local').innerHTML = icon('play') + '开始对局 <span>你 + ' + (setup.n - 1) + ' AI</span>';
+    $('btn-local').onclick = function () { App.start(setup.n, setup.mode, setup.diff); };
+    $('btn-online').innerHTML = icon('users') + '在线联机';
+    $('btn-online').onclick = function () { global.Lobby.enter(); };
+    $('btn-leaderboard').hidden = cloudHosted || global.location.protocol === 'file:';
+    $('btn-leaderboard').onclick = function () { App.showLeaderboard(); };
+    $('btn-changelog-start').onclick = App.showChangelog;
+    $('btn-guide').innerHTML = icon('info') + '玩法速览';
+    $('btn-guide').onclick = function () {
+      showModal('<h3>' + icon('cards') + '玩法速览</h3>' +
+        '<p>每人以 $6,000 和 6 张手牌开局，结算时总资产最高的玩家获胜。</p>' +
+        '<h4>1　放置地块</h4><p>选择手牌或高亮格，查看结果后确认。连接独立地块可成立公司，紧邻已有公司则扩大它的规模。</p>' +
+        '<h4>2　处理并购</h4><p>连通多家公司时，大公司吞并小公司。被吞并公司的股东可获得红利，再决定保留、卖出或按 2 换 1 换股。达到 11 格的公司不能被吞并。</p>' +
+        '<h4>3　买股与补牌</h4><p>每回合最多买 3 股，也可跳过。系统会自动补牌。当一家公司达到 41 格，或所有已成立公司都达到 11 格时，可在买股阶段宣布结束。</p>' +
+        '<div class="modal-actions"><button id="guide-close">返回设置</button></div>');
+      $('guide-close').onclick = closeModal;
+    };
+  }
+
   App.showStartModal = function () {
     if (App.adapter) { App.adapter.destroy(); App.adapter = null; }
-    var selectedMode = 'classic';
-    var selectedAILevel = readAILevel();
-    var modeDesc = {
-      classic: '经典模式：并购时前 2 名股东获得分红（股价 × 10 / × 5）',
-      tycoon: '大亨模式：并购时前 3 名股东均获得分红（按股价查官方大亨红利表）；仅 2 位股东时忽略第三大股东红利；唯一股东得第一+第三档'
-    };
-    function renderModeSection() {
-      return '<div class="mode-toggle">' +
-             '<button class="mode-btn' + (selectedMode === 'classic' ? ' active' : '') + '" data-mode="classic">经典模式</button>' +
-             '<button class="mode-btn' + (selectedMode === 'tycoon' ? ' active' : '') + '" data-mode="tycoon">大亨模式</button>' +
-             '</div>' +
-             '<p class="mode-desc">' + modeDesc[selectedMode] + '</p>';
-    }
-    // AI 难度：三档，仅影响 AI 决策，不改变规则
-    function renderDiffSection() {
-      var html = '<div class="mode-toggle" id="diff-section">';
-      for (var i = 0; i < AI_LEVELS.length; i++) {
-        var lv = AI_LEVELS[i];
-        html += '<button class="mode-btn' + (selectedAILevel === lv ? ' active' : '') + '" data-diff="' + lv + '">' +
-                AI_LEVEL_LABEL[lv] + '</button>';
-      }
-      html += '</div><p class="mode-desc">' + AI_LEVEL_DESC[selectedAILevel] + '</p>';
-      return html;
-    }
-    var opts = '';
-    for (var n = 3; n <= 6; n++) {
-      opts += '<button class="chain-btn" data-n="' + n + '"><span class="swatch" style="background:var(--accent)"></span>' +
-              n + ' 人对局<span class="info">1 人类 + ' + (n - 1) + ' AI</span></button>';
-    }
-    var onlineBtn = '<button class="chain-btn online-btn" id="btn-online">' + icon('users') +
-                    '<span class="btn-name">在线联机</span><span class="info">与朋友在线对战</span></button>';
-    var lbBtn = '<button class="chain-btn online-btn" id="btn-leaderboard">' + icon('table') +
-                '<span class="btn-name">全服排行榜</span><span class="info">单机/联机分榜 · 每榜前 20 名</span></button>';
-    var clBtn = '<button class="chain-btn online-btn" id="btn-changelog-start">' + icon('clock') +
-                '<span class="btn-name">更新日志</span><span class="info">查看版本更新内容</span></button>';
-    showModal('<img src="cover.jpg" alt="并购 Acquire" class="modal-cover">' +
-              '<h3>' + icon('crown') + '并购 Acquire</h3><p>选择模式：</p>' +
-              '<p class="modal-section-title">单机 vs AI</p>' +
-              '<div id="mode-section">' + renderModeSection() + '</div>' +
-              '<p class="modal-section-title">AI 难度</p>' +
-              '<div id="diff-wrap">' + renderDiffSection() + '</div>' + opts +
-              '<p class="modal-section-title">联机</p>' + onlineBtn +
-              '<p class="modal-section-title">排行榜</p>' + lbBtn +
-              '<p class="modal-section-title">其他</p>' + clBtn,
-              // ✕ / 遮罩 / Esc 都走同一个出口：收起弹窗并把顶栏回到“未开局”形态
-              { onClose: function () {
-                  $('top-actions').innerHTML = topBtn('btn-changelog-top', 'clock', '更新日志', true) +
-                                               topBtn('btn-restart', 'refresh', '新游戏', false);
-                  $('btn-changelog-top').onclick = function () { App.showChangelog(); };
-                  $('btn-restart').onclick = function () { App.showStartModal(); };
-                } });
-
-    // 模式切换
-    var modeSection = $('mode-section');
-    if (modeSection) {
-      modeSection.addEventListener('click', function (e) {
-        var btn = e.target.closest('[data-mode]');
-        if (!btn) return;
-        selectedMode = btn.getAttribute('data-mode');
-        modeSection.innerHTML = renderModeSection();
-      });
-    }
-    // AI 难度切换
-    var diffWrap = $('diff-wrap');
-    if (diffWrap) {
-      diffWrap.addEventListener('click', function (e) {
-        var btn = e.target.closest('[data-diff]');
-        if (!btn) return;
-        var lv = btn.getAttribute('data-diff');
-        if (AI_LEVELS.indexOf(lv) < 0) return;
-        selectedAILevel = lv;
-        diffWrap.innerHTML = renderDiffSection();
-      });
-    }
-    var btns = $('modal').querySelectorAll('[data-n]');
-    for (var i = 0; i < btns.length; i++) {
-      btns[i].onclick = function () {
-        App.start(parseInt(this.getAttribute('data-n'), 10), selectedMode, selectedAILevel);
-      };
-    }
-    var ob = $('btn-online');
-    if (ob) ob.onclick = function () { Lobby.enter(); };
-    var lb = $('btn-leaderboard');
-    if (lb) lb.onclick = function () { App.showLeaderboard(); };
-    var cl = $('btn-changelog-start');
-    if (cl) cl.onclick = function () { App.showChangelog(); };
+    if (global.Lobby && global.Lobby.disconnect) global.Lobby.disconnect();
+    App.game = null;
+    closeModal();
+    $('app').hidden = true;
+    $('home').hidden = false;
+    setPanel(null);
+    renderSetup();
   };
+
+  function setPanel(id) {
+    document.querySelectorAll('#panel-tabs button').forEach(function (tab) {
+      var target = tab.getAttribute('aria-controls');
+      var active = target === id;
+      tab.setAttribute('aria-expanded', String(active));
+      $(target).classList.toggle('expanded', active);
+    });
+  }
 
   // ---------- 主题切换 ----------
   function applyTheme(t) {
@@ -1478,34 +1450,25 @@
   document.addEventListener('DOMContentLoaded', function () {
     var tg = $('theme-toggle');
     if (tg) tg.onclick = toggleTheme;
-    // 可折叠面板：点击 h2 切换 expanded 类（移动端默认折叠，CSS 控制）
-    document.querySelectorAll('.panel.collapsible > h2').forEach(function (h2) {
-      h2.style.cursor = 'pointer';
-      h2.addEventListener('click', function () {
-        h2.parentNode.classList.toggle('expanded');
-        syncMobileMetrics();
-      });
+    document.querySelectorAll('#panel-tabs button').forEach(function (tab) {
+      tab.onclick = function () {
+        setPanel(tab.getAttribute('aria-expanded') === 'true' ? null : tab.getAttribute('aria-controls'));
+      };
     });
     // 点遮罩关闭（仅 dismissible 弹窗）：只算点在遮罩本身，冒泡自 #modal 内部的不计
     $('modal-overlay').addEventListener('click', function (e) {
       if (e.target !== this || !this.classList.contains('dismissible')) return;
       dismissModal();
     });
-    // Esc 同上；输入法候选框开着时 e.key 可能是 'Process'，靠 keyCode 27 兼容
     document.addEventListener('keydown', function (e) {
+      if (e.isComposing || e.key !== 'Escape') return;
       var ov = $('modal-overlay');
-      if (!ov || ov.classList.contains('hidden') || !ov.classList.contains('dismissible')) return;
-      if (e.key === 'Escape' || e.key === 'Esc' || e.keyCode === 27) dismissModal();
+      if (!ov.classList.contains('hidden')) {
+        if (ov.classList.contains('dismissible')) dismissModal();
+      } else if (document.querySelector('.panel.expanded')) setPanel(null);
+      else if (App.selectedTile) App.selectTile(null);
     });
-    // 顶栏/底栏高度会随文案与阶段变化，用 ResizeObserver 跟着重算 CSS 变量
-    if (global.ResizeObserver) {
-      var ro = new ResizeObserver(syncMobileMetrics);
-      if ($('topbar')) ro.observe($('topbar'));
-      if ($('bottom-bar')) ro.observe($('bottom-bar'));
-    }
-    global.addEventListener('resize', syncMobileMetrics);
-    global.addEventListener('orientationchange', syncMobileMetrics);
-    App.showStartModal();
+    renderSetup();
   });
 
 })(typeof window !== 'undefined' ? window : globalThis);

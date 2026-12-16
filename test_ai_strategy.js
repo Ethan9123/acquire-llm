@@ -51,6 +51,34 @@ function setBank(g, shares) {
   for (var c = 0; c < 7; c++) g.bankShares[c] = shares[c] !== undefined ? shares[c] : 25;
 }
 
+function setRemainingTiles(g) {
+  var used = new Set(Object.keys(g.board));
+  g.players.forEach(function (player) { player.hand.forEach(function (tile) { used.add(tile); }); });
+  g.tiles = [];
+  for (var c = 0; c < E.COLS.length; c++) {
+    for (var r = 0; r < E.ROWS; r++) {
+      var tile = E.tileId(c, r);
+      if (!used.has(tile)) g.tiles.push(tile);
+    }
+  }
+}
+
+function lowTierMerger(shares) {
+  var g = makeGame();
+  var victim = E.CHAINS.findIndex(function (chain) { return chain.tier === 0; });
+  var acquirer = E.CHAINS.findIndex(function (chain) { return chain.tier === 1; });
+  setupChain(g, victim, ['A1', 'A2', 'A3']);
+  setupChain(g, acquirer, ['A5', 'A6', 'A7', 'A8', 'A9']);
+  setPlayer(g, 0, 5000, { [victim]: shares });
+  setBank(g, { [victim]: E.SHARES_PER_CHAIN - shares });
+  setHand(g, 0, ['A4']);
+  setHand(g, 1, ['I11']);
+  setHand(g, 2, ['I12']);
+  setRemainingTiles(g);
+  g.playTile('A4');
+  return g;
+}
+
 var ai = new AI();
 
 console.log('=== AI 策略场景测试 ===\n');
@@ -210,35 +238,31 @@ console.log('[测试 6] 终局宣布：领先时应宣布结束');
   }
 })();
 
-// ---------- 测试 7: 选吞并方 - 应选自家大股东的连锁 ----------
-console.log('[测试 7] 选吞并方：应选自己是最大股东的连锁');
+// ---------- 测试 7: 选吞并方 ----------
+console.log('[测试 7] 选吞并方：现金退出与保住控制权');
 (function () {
   var g = makeGame();
-  g.phase = 'chooseAcquirer';
-  g.currentPlayer = 0;
-  // Grok规模3，Gemini规模3，可互相吞并
-  setupChain(g, 0, ['A1','A2','A3']);
-  setupChain(g, 1, ['A4','A5','A6']);
-  // AI0 是Grok大股东(3股)，不是Gemini股东
+  // 两家同档同规模的连锁由 A4 连接。双方各持 3 股时，先兑现奖金仍能买到并列第一。
+  setupChain(g, 0, ['A1', 'A2', 'A3']);
+  setupChain(g, 1, ['A5', 'A6', 'A7']);
   setPlayer(g, 0, 5000, { 0: 3, 1: 0 });
   setPlayer(g, 1, 5000, { 1: 3 });
   setPlayer(g, 2, 5000, {});
-  setBank(g, {});
-
-  g.pendingMerge = {
-    tileId: 'A3',
-    allChains: [0, 1],
-    acquirerChoices: [0, 1],
-    victims: [],
-    currentHolder: 0,
-    currentVictim: -1,
-    stepIndex: -1,
-    acquirer: -1
-  };
+  setBank(g, { 0: 22, 1: 22 });
+  setHand(g, 0, ['A4']);
+  setHand(g, 1, ['I11']);
+  setHand(g, 2, ['I12']);
+  setRemainingTiles(g);
+  g.playTile('A4');
 
   var d = ai.decide(g);
   assert(d.action === 'chooseAcquirer', '应选择吞并方');
-  assert(d.chain === 0, '应选Grok（自家大股东）作为吞并方，实际选 ' + d.chain);
+  assert(d.chain === 1, '能兑现奖金并买回并列第一时，应选择对手连锁存续');
+
+  // 对手控制 6 股时，本回合买股已无法追平，保住自家控制权更有利。
+  g.players[1].shares[1] = 6;
+  g.bankShares[1] = E.SHARES_PER_CHAIN - 6;
+  assert(ai.decide(g).chain === 0, '无法买回控制权时，应选择自家连锁存续');
 })();
 
 // ---------- 测试 8: 不帮对手扩张 ----------
@@ -295,34 +319,10 @@ console.log('[测试 9] 预合并买入：手中有合并牌时应提前买入�
 // ---------- 测试 10: 低档股处置 - 低档被吞并应卖出而非保留 ----------
 console.log('[测试 10] 低档股处置：低档连锁被吞应卖出非保留');
 (function () {
-  var g = makeGame();
-  g.phase = 'resolveHolder';
-  g.currentPlayer = 0;
-  // Grok(tier0,低档)规模3被智谱(tier1)吞并
-  setupChain(g, 0, ['B1','B2','B3']);
-  setupChain(g, 2, ['A1','A2','A3','A4','A5']);
-  setPlayer(g, 0, 5000, { 0: 3, 2: 0 });
-  setPlayer(g, 1, 5000, {});
-  setPlayer(g, 2, 5000, {});
-  setBank(g, { 2: 20 });
-
-  g.pendingMerge = {
-    tileId: 'A1',
-    allChains: [2, 0],
-    acquirer: 2,
-    victims: [0],
-    currentHolder: 0,
-    currentVictim: 0,
-    currentVictimSize: 3,
-    currentVictimPrice: E.stockPrice(0, 3),
-    stepIndex: 0,
-    acquirerChoices: [2]
-  };
-
+  var g = lowTierMerger(3);
   var d = ai.decide(g);
   assert(d.action === 'resolveHolder', '应选择处置股票');
-  // 低档被中档吞并：换股或卖出，不应保留
-  assert(d.hold === 0, '低档股被吞不应保留，hold=' + d.hold);
+  assert(d.hold === 0 && d.sell >= 1, '低档股被吞应卖出无法换股的余股');
 })();
 
 // ---------- 测试 11: 防御性创始 - 不应在易被吞并位置建链 ----------
@@ -376,29 +376,7 @@ console.log('[测试 12] 价格档跳跃：接近下一档时扩张价值更高'
 // ---------- 测试 13: 低档被中档吞并应换股 ----------
 console.log('[测试 13] 低档被中档吞并：应换股获取更高价值');
 (function () {
-  var g = makeGame();
-  g.phase = 'resolveHolder';
-  g.currentPlayer = 0;
-  setupChain(g, 0, ['B1','B2','B3']);
-  setupChain(g, 2, ['A1','A2','A3','A4','A5']);
-  setPlayer(g, 0, 5000, { 0: 4 });  // 持Grok4股
-  setPlayer(g, 1, 5000, {});
-  setPlayer(g, 2, 5000, {});
-  setBank(g, { 2: 20 });
-
-  g.pendingMerge = {
-    tileId: 'A1',
-    allChains: [2, 0],
-    acquirer: 2,
-    victims: [0],
-    currentHolder: 0,
-    currentVictim: 0,
-    currentVictimSize: 3,
-    currentVictimPrice: E.stockPrice(0, 3),
-    stepIndex: 0,
-    acquirerChoices: [2]
-  };
-
+  var g = lowTierMerger(4);
   var d = ai.decide(g);
   assert(d.action === 'resolveHolder', '应选择处置股票');
   // 低档被中档吞并：换股价值（中档股+奖金潜力）> 卖出价值，不应保留
@@ -800,23 +778,21 @@ console.log('[测试 28] 位置价值：中心连锁更值得扩张');
   var g = makeGame();
   g.phase = 'playTile';
   g.currentPlayer = 0;
-  // Grok在边角（A1-A3，左边角），GPT在中心（E5-E7）
+  // 两家同档、同规模且持股相同，单独比较位置。
   setupChain(g, 0, ['A1','A2','A3']);
-  setupChain(g, 6, ['E5','E6','E7']);
-  setPlayer(g, 0, 5000, { 0: 3, 6: 3 });
+  setupChain(g, 1, ['E5','E6','E7']);
+  setPlayer(g, 0, 5000, { 0: 3, 1: 3 });
   setPlayer(g, 1, 5000, {});
   setPlayer(g, 2, 5000, {});
-  // AI0 手牌：A4扩张Grok（边角），E8扩张GPT（中心）
-  setHand(g, 0, ['A4', 'E8', 'I6', 'H8', 'G5', 'F3']);
-  setHand(g, 1, ['I7','H7','G7','F7','D7','C7']);
-  setHand(g, 2, ['I9','H9','G9','F9','D9','C9']);
-  setBank(g, {});
-  g.tiles = [];
+  setHand(g, 0, ['A4', 'E8']);
+  setHand(g, 1, ['I11']);
+  setHand(g, 2, ['I12']);
+  setBank(g, { 0: 22, 1: 22 });
+  setRemainingTiles(g);
 
   var d = ai.decide(g);
   assert(d.action === 'playTile', '应选择出牌');
-  // 中心位置扩张潜力大，应优先扩张GPT
-  assert(d.tile === 'E8', '应优先扩张中心连锁GPT，实际选 ' + d.tile);
+  assert(d.tile === 'E8', '应优先扩张同档的中心连锁，实际选 ' + d.tile);
 })();
 
 // ---------- 测试 29: 手牌规划 - 保留关键合并牌 ----------
@@ -1034,6 +1010,8 @@ console.log('[测试 37] 股票拒绝：领先者更倾向买入锁定大股东'
   setPlayer(g, 1, 5000, { 0: 2, 6: 0 });  // AI1 落后+Grok第二
   setPlayer(g, 2, 4000, { 0: 0, 6: 0 });
   setHand(g, 0, ['E1','F1','G1','H1','I1','D6']);
+  setHand(g, 1, ['I11']);
+  setHand(g, 2, ['I12']);
   setBank(g, { 0: 4, 6: 25 });
 
   var d = ai.decide(g);
@@ -1221,6 +1199,44 @@ console.log('[测试 44] 现金不足vs充足：现金不足时更倾向发起�
   // 现金不足时更应发起合并（获取奖金）；现金充足时可能选择保留合并牌
   // 至少验证：现金不足时会发起合并
   assert(dLow.tile === 'A5', '现金不足时应发起合并，实际选 ' + dLow.tile);
+})();
+
+console.log('[测试 45] 终局前瞻：落子后反超并宣布结束');
+(function () {
+  var g = makeGame();
+  setupChain(g, 0, ['A1','A2','A3','A4','A5','A6','A7','A8','A9','A10']);
+  setPlayer(g, 0, 5000, { 0: 3 });
+  setPlayer(g, 1, 20500, {});
+  setPlayer(g, 2, 5000, {});
+  setHand(g, 0, ['I12', 'A11']);
+  setHand(g, 1, ['I11']);
+  setHand(g, 2, ['H12']);
+  setBank(g, { 0: 22 });
+  setRemainingTiles(g);
+
+  var losing = ai._cloneGame(g);
+  losing.forceEnd();
+  assert(ai._evaluatePosition(losing, 0) < ai._evaluatePosition(g, 0),
+    '已经落败的终局应排在尚可反超的局面之后');
+  var move = ai.decide(g);
+  assert(move.tile === 'A11', '应选可立即反超的扩张牌，实际选 ' + move.tile);
+  g.playTile('A11');
+  assert(ai.decide(g).action === 'declareEnd', '反超后应立即宣布结束');
+  g.declareEnd();
+  assert(g.ranking[0].index === 0, '引擎结算应判该玩家获胜');
+})();
+
+console.log('[测试 46] 终局预判：同规模连锁合并后达到安全线');
+(function () {
+  var g = makeGame();
+  setupChain(g, 0, ['A1','A2','A3','A4','A5']);
+  setupChain(g, 1, ['A7','A8','A9','A10','A11']);
+  setHand(g, 0, ['I10']);
+  setHand(g, 1, ['A6']);
+  setHand(g, 2, ['I12']);
+  setRemainingTiles(g);
+  assert(!g.canDeclareEnd() && ai._opponentCanDeclareNextTurn(g, 0),
+    '对手可合并两家 5 格连锁到 11 格，应预判其有机会结束');
 })();
 
 console.log('\n=== 测试结果 ===');

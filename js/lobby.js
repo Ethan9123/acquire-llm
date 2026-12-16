@@ -8,17 +8,7 @@
   var Net = global.AcquireNet;
   // 延迟获取 UI：lobby.js 可能在 ui.js 之前/之后加载，统一在调用时取最新引用
   function UI() { return global.AcquireUI; }
-  var E = global.AcquireEngine;
-  var ICONS_LAZY = null; // 复用 ui.js 的 icon 函数太重，这里用简单文本图标
-
-  // 简单图标（避免依赖 ui.js 内部 ICONS）
-  function ic(name) {
-    var map = {
-      users: '👥', crown: '👑', lock: '🔒', robot: '🤖', user: '👤',
-      refresh: '🔄', play: '▶', x: '✕', plus: '+', minus: '−', info: 'ℹ', alert: '⚠', check: '✓'
-    };
-    return map[name] ? '<span class="emoji-ic">' + map[name] + '</span>' : '';
-  }
+  function ic(name) { return UI().icon(name); }
 
   // AI 难度档位（与服务端/引擎保持一致）
   var AI_DIFFS = ['easy', 'normal', 'hard'];
@@ -28,6 +18,8 @@
   var Lobby = {
     name: '',
     code: '',
+    reconnectToken: null,
+    pendingEntry: null,
     isHost: false,
     yourSeat: -1,
     bound: false,
@@ -60,7 +52,7 @@
   var ROOM_KEY = 'acquire-room';
 
   function saveRoom(code) {
-    try { localStorage.setItem(ROOM_KEY, JSON.stringify({ code: code, name: Lobby.name })); } catch (e) {}
+    try { localStorage.setItem(ROOM_KEY, JSON.stringify({ code: code, name: Lobby.name, token: Lobby.reconnectToken })); } catch (e) {}
   }
 
   function readSavedRoom() {
@@ -76,6 +68,7 @@
   // 清除房间记录：正常离开/被踢/对局结束/恢复失败时调用
   Lobby.clearRoom = function () {
     Lobby.code = '';
+    Lobby.reconnectToken = null;
     Lobby.resuming = null;
     cancelResumeRetry();
     try { localStorage.removeItem(ROOM_KEY); } catch (e) {}
@@ -89,6 +82,10 @@
   var RESUME_RETRY_MAX = 25; // 约 100s，覆盖服务端回收僵尸 session 的最坏情况
   var resumeRetry = 0;
   var resumeRetryTimer = null;
+
+  function sendResume() {
+    Net.send({ type: 'reconnect', code: Lobby.code, token: Lobby.reconnectToken });
+  }
 
   function cancelResumeRetry() {
     if (resumeRetryTimer) { clearTimeout(resumeRetryTimer); resumeRetryTimer = null; }
@@ -107,17 +104,30 @@
     resumeRetryTimer = setTimeout(function () {
       resumeRetryTimer = null;
       if (!Lobby.code || !Lobby.resuming) return;
-      if (!Net.ws || Net.ws.readyState !== 1) { Net.connect(); return; } // 连上后状态回调会重发 reconnect
-      Net.send({ type: 'reconnect', code: Lobby.code, name: Lobby.name });
+      if (!Net.ws || Net.ws.readyState !== 1) { Net.connect(Net.roomUrl(Lobby.code)); return; }
+      sendResume();
     }, RESUME_RETRY_MS);
   }
+
+  // 返回首页时停止接收旧房间的更新，保留本地重连凭证。
+  Lobby.disconnect = function () {
+    if (!Lobby.bound) return;
+    Lobby.code = '';
+    Lobby.resuming = Lobby.pendingEntry = null;
+    Lobby.pendingMenu = Lobby.isHost = false;
+    Lobby.reconnectToken = null;
+    cancelResumeRetry();
+    if (Net.ws) Net.ws.onmessage = null;
+    Net.close();
+    if (bannerEl) bannerEl.classList.add('hidden');
+  };
 
   // 进入在线流程：输入昵称
   Lobby.enter = function () {
     // 优先从本地存储恢复昵称
     try { Lobby.name = localStorage.getItem('acquire-name') || ''; } catch (e) {}
     var html = '<h3>' + ic('users') + '在线联机</h3>' +
-               '<p>请输入你的昵称：</p>' +
+               '<p><label for="lobby-name">你的昵称</label></p>' +
                '<div class="lobby-row"><input type="text" id="lobby-name" maxlength="16" placeholder="昵称" ' +
                'autocomplete="nickname" autocapitalize="none" spellcheck="false" enterkeyhint="done" ' +
                'value="' + escapeHtml(Lobby.name) + '"></div>' +
@@ -145,7 +155,7 @@
     var inp = $('lobby-name');
     if (inp) {
       inp.focus();
-      inp.onkeydown = function (e) { if (e.key === 'Enter') $('lobby-confirm-name').onclick(); };
+      inp.onkeydown = function (e) { if (!e.isComposing && e.key === 'Enter') $('lobby-confirm-name').onclick(); };
     }
   };
 
@@ -164,10 +174,12 @@
     Net.on('room_created', function (msg) {
       Lobby.code = msg.code;
       Lobby.isHost = true;
-      saveRoom(msg.code);
     });
     Net.on('joined', function (msg) {
       Lobby.code = msg.code;
+      Lobby.pendingEntry = null;
+      Lobby.reconnectToken = msg.token || Lobby.reconnectToken;
+      Net.url = Net.roomUrl(msg.code);
       Lobby.yourSeat = msg.seat;
       Lobby.isHost = !!msg.isHost;
       Lobby.resuming = null;
@@ -192,17 +204,19 @@
     });
     Net.on('kicked', function (msg) {
       notify(msg.reason === 'left' ? '已离开房间' : '已被移出房间');
+      Net.close();
       Lobby.clearRoom();
       Lobby.isHost = false;
       Lobby.yourSeat = -1;
       Lobby.enter();
     });
     Net.on('error', function (msg) {
+      Lobby.pendingEntry = null;
       // 回到房间失败：区分“房间真的没了”与“旧连接尚未释放的暂时冲突”，
       // 前者才清记录，后者等一等重试（一律 clearRoom 会让玩家永久失去这局）
       if (Lobby.resuming) {
         var viaMenu = Lobby.resuming === 'menu';
-        var roomGone = (msg.message === '房间不存在' || msg.message === '无此玩家');
+        var roomGone = (msg.message === '房间不存在' || msg.message === '无此玩家' || msg.message === '重连凭证无效');
         var conflict = !!msg.message && msg.message.indexOf('已在房间中在线') >= 0;
         if (conflict && resumeRetry < RESUME_RETRY_MAX) {
           resumeRetry++;
@@ -237,8 +251,10 @@
         // 新连接上是全新会话，需先重发 hello 恢复昵称，再重绑座位
         if (Lobby.name) Net.send({ type: 'hello', name: Lobby.name });
         if (Lobby.code) {
-          Lobby.resuming = 'auto';
-          Net.send({ type: 'reconnect', code: Lobby.code, name: Lobby.name });
+          Lobby.resuming = Lobby.resuming || 'auto';
+          sendResume();
+        } else if (Lobby.pendingEntry) {
+          Net.send(Lobby.pendingEntry);
         }
       }
     });
@@ -291,19 +307,16 @@
     var resumeEl = $('btn-resume');
     if (resumeEl) resumeEl.onclick = function () {
       Lobby.code = saved.code;
+      Lobby.reconnectToken = saved.token || null;
       Lobby.resuming = 'menu';
       resumeEl.disabled = true;
       var label = resumeEl.querySelector('.btn-name');
       if (label) label.textContent = '正在回到房间…';
-      if (!Net.ws || Net.ws.readyState !== 1) {
-        // 连上后由状态回调自动 hello + reconnect
-        Net.connect();
-      } else {
-        Net.send({ type: 'reconnect', code: Lobby.code, name: Lobby.name });
-      }
+      Net.connect(Net.roomUrl(Lobby.code));
     };
     $('btn-create').onclick = function () {
-      Net.send({ type: 'create_room', mode: selectedMode });
+      Lobby.pendingEntry = { type: 'create_room', mode: selectedMode };
+      Net.connect(Net.roomUrl());
       // 等 room_created + joined + lobby_update 后渲染房间
     };
     $('btn-join').onclick = function () { Lobby.showJoinInput(); };
@@ -312,7 +325,7 @@
 
   Lobby.showJoinInput = function () {
     var html = '<h3>' + ic('play') + '加入房间</h3>' +
-               '<p>请输入房主告诉你的 4 位房间号：</p>' +
+               '<p><label for="join-code">请输入 4 位房间号</label></p>' +
                // 房间号是 4 位大写字母：关掉自动纠错与候选词，避免手机端把 "abcd" 改成 "Abcd" 或弹输入建议
                '<div class="lobby-row"><input type="text" id="join-code" maxlength="4" placeholder="ABCD" ' +
                'autocapitalize="characters" autocomplete="off" spellcheck="false" enterkeyhint="go" ' +
@@ -325,13 +338,14 @@
     var inp = $('join-code');
     if (inp) {
       inp.focus();
-      inp.onkeydown = function (e) { if (e.key === 'Enter') $('join-confirm').onclick(); };
+      inp.onkeydown = function (e) { if (!e.isComposing && e.key === 'Enter') $('join-confirm').onclick(); };
     }
     $('join-back').onclick = function () { Lobby.showMenu(); };
     $('join-confirm').onclick = function () {
       var code = ($('join-code').value || '').trim().toUpperCase();
-      if (code.length !== 4) { notify('房间号为 4 位字符', 'error'); return; }
-      Net.send({ type: 'join_room', code: code });
+      if (!/^[A-Z2-9]{4}$/.test(code)) { notify('请输入有效的 4 位房间号', 'error'); return; }
+      Lobby.pendingEntry = { type: 'join_room', code: code };
+      Net.connect(Net.roomUrl(code));
     };
   };
 
@@ -340,7 +354,7 @@
     if (!lobby) return;
     var seatsHtml = '';
     lobby.seats.forEach(function (s) {
-      var cls = 'seat-row' + (s.isYou ? ' you' : '') + (!s.online ? ' offline' : '');
+      var cls = 'seat-row' + (s.isYou ? ' you' : '') + (!s.isAI && !s.online ? ' offline' : '');
       var tag = s.isAI
         ? ic('robot') + ' AI · ' + aiDiffLabel(lobby.aiDifficulty)
         : (s.online ? ic('user') + ' 在线' : ic('user') + ' 离线');
@@ -399,11 +413,20 @@
     actions += '<button class="secondary" id="btn-leave">' + ic('x') + '离开房间</button>';
 
     var html = '<h3>' + ic('crown') + '房间 ' + lobby.code + '</h3>' +
-               '<p>把房间号 <b class="room-code">' + lobby.code + '</b> 分享给朋友，让他们加入。</p>' +
+               '<p>邀请朋友输入房间号加入 <button class="secondary" id="copy-room">复制房间号</button></p>' +
                '<div class="seats-list">' + seatsHtml + '</div>' +
                modeHtml + diffHtml +
                '<div class="btn-row-vertical lobby-actions">' + actions + '</div>';
     showModal(html);
+
+    $('copy-room').onclick = async function () {
+      try {
+        await global.navigator.clipboard.writeText(lobby.code);
+        notify('已复制房间号 ' + lobby.code, 'success');
+      } catch (e) {
+        notify('请手动复制房间号 ' + lobby.code);
+      }
+    };
 
     // 房主切换模式
     var modeToggle = $('room-mode-toggle');

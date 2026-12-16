@@ -112,7 +112,7 @@ Room.prototype.addAI = function () {
 // 移除某个 AI 座位（仅未开始时；房主操作）
 Room.prototype.removeAI = function (seatIdx) {
   if (this.started) return { ok: false, err: '游戏已开始' };
-  if (seatIdx < 0 || seatIdx >= this.seats.length) return { ok: false, err: '无效座位' };
+  if (!Number.isInteger(seatIdx) || seatIdx < 0 || seatIdx >= this.seats.length) return { ok: false, err: '无效座位' };
   if (!this.seats[seatIdx].isAI) return { ok: false, err: '只能移除 AI 座位' };
   this.seats.splice(seatIdx, 1);
   // 重新编号
@@ -280,6 +280,7 @@ module.exports = {
   Room: Room,
   Seat: Seat,
   RoomManager: RoomManager,
+  genCode: genCode,
   AI_DIFFICULTIES: AI_DIFFICULTIES,
   normalizeAIDifficulty: normalizeAIDifficulty
 };
