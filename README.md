@@ -63,6 +63,8 @@ npm start
 
 部署凭据存放在 GitHub 的 `production` 环境中，仅允许 `main` 分支使用。`CLOUDFLARE_ACCOUNT_ID` 为账户 ID。轮换 `CLOUDFLARE_API_TOKEN` 时，在 Cloudflare 的 `acquire-llm` → Settings → Builds → API token for external CI/CD 中创建仅限该 Worker 的 Individual Workers Editor 令牌。更新环境密钥后可在最新一次运行中重试失败的部署任务。
 
+自动部署只发布 Worker 版本和静态资源，保留现有域名和路由。修改域名、路由或新增 Durable Object 迁移时，需另行部署这些变更。
+
 正式站点为 [acquire.try-board-game.uk](https://acquire.try-board-game.uk/)。Worker 提供网页和 WebSocket，每个房间的状态由单独的 Durable Object 保存。玩家使用原浏览器中的重连凭证恢复座位。
 
 ```powershell

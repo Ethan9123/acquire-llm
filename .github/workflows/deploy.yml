@@ -32,7 +32,7 @@ jobs:
           npm run test:online
           node test_ui.js
       - name: Build Worker and static assets
-        run: npx --no-install wrangler deploy --dry-run
+        run: npx --no-install wrangler versions upload --dry-run
 
   deploy:
     needs: verify
@@ -71,7 +71,10 @@ jobs:
             echo "::error::Configure CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID in production, then re-run this job."
             exit 1
           fi
-          npx --no-install wrangler deploy --message "GitHub main $GITHUB_SHA"
+          # Keep the existing custom domain and triggers outside the CI token's scope.
+          tag="gh-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          npx --no-install wrangler versions upload --tag "$tag" --message "GitHub main $GITHUB_SHA"
+          npx --no-install wrangler versions deploy --version-tag "$tag@100%" --yes --message "GitHub main $GITHUB_SHA"
       - name: Verify live revision and WebSocket room
         run: |
           for attempt in {1..12}; do
