@@ -159,10 +159,12 @@ button:active:not(:disabled) { transform:translateY(1px); }
 #app {
   max-width:1440px; margin:auto; padding:14px; height:100vh; height:100dvh; min-height:640px;
   display:grid; gap:12px; grid-template-columns:minmax(0,1fr) clamp(320px,26vw,370px);
-  grid-template-rows:auto minmax(0,1.35fr) minmax(0,1fr) auto;
-  grid-template-areas:"top top" "board stocks" "board players" "dock log";
+  grid-template-rows:auto minmax(0,1fr) 132px;
+  grid-template-areas:"top top" "board info" "dock info";
 }
-#layout, #sidebar { display:contents; }
+#layout { display:contents; }
+/* 侧栏独立分配高度，长记录只在面板内滚动。 */
+#sidebar { grid-area:info; display:flex; flex-direction:column; gap:12px; min-height:0; }
 #panel-tabs { display:none; }
 #topbar {
   grid-area:top; display:flex; align-items:center; padding:9px 14px; gap:10px;
@@ -191,9 +193,25 @@ button:active:not(:disabled) { transform:translateY(1px); }
   position:sticky; top:-10px; margin-bottom:6px; padding:5px 0;
   background:inherit; z-index:2;
 }
-#chains-panel { grid-area:stocks; }
-#players-panel { grid-area:players; }
-#log-panel { grid-area:log; }
+.collapsible h2 { padding:0; }
+.collapsible h2 button {
+  width:100%; padding:5px 0; border:0; color:inherit; background:transparent;
+  font:inherit; letter-spacing:inherit; justify-content:flex-start;
+}
+.collapsible h2 button:hover { color:var(--accent); box-shadow:none; }
+.collapsible h2 span { margin-left:auto; font-size:12px; color:var(--accent); font-weight:600; }
+.collapsible h2 span::before { content:"收起"; }
+.collapsible h2 button::after {
+  content:""; width:6px; height:6px; margin:3px 4px 0 0;
+  border:solid var(--accent); border-width:2px 2px 0 0; transform:rotate(-45deg);
+}
+.collapsible [aria-expanded="false"] span::before { content:"展开"; }
+.collapsible [aria-expanded="false"]::after { transform:rotate(135deg); margin-top:-3px; }
+.collapsible:has([aria-expanded="false"]) h2 { margin-bottom:0; }
+#chains-panel { flex:1.4; }
+#players-panel { flex:1; }
+#log-panel { flex:0.6; overflow-wrap:anywhere; }
+#sidebar .collapsible:has([aria-expanded="false"]) { flex:none; }
 #board-wrap {
   grid-area:board; padding:10px; display:grid; gap:8px; grid-template-rows:minmax(0,1fr) auto;
   background:linear-gradient(120deg,#885735,#69422b 54%,#966440);
@@ -257,7 +275,7 @@ button:active:not(:disabled) { transform:translateY(1px); }
 /* 手牌与交易 */
 #bottom-bar {
   grid-area:dock; display:grid; grid-template-columns:minmax(0,1.35fr) minmax(252px,1fr);
-  gap:12px; height:132px;
+  gap:12px;
 }
 #hand-panel { background:#103f38; color:var(--gold); border:1px solid #dab57596; }
 #wallet { margin-left:auto; color:white; }
@@ -1023,14 +1041,17 @@ button.hand-tile:disabled:not(.dead) { opacity:.86; cursor:default; }
   .chain-safe-icon { width:12px; }
   .player-row .player-worth { float:right; margin:6px 0 0 4px; }
   .player-row { display:flow-root; }
+  #app:has(.buying) #sidebar { grid-row:2; }
   #app:has(.buying) #log-panel { display:none; }
   #bottom-bar.buying { grid-column:1/-1; }
   .buy-list { grid-template-columns:repeat(auto-fit,minmax(min(100%,207px),1fr)); }
   .buy-list .buy-row { padding:5px; }
 }
 @media (min-width:960px) and (max-height:740px) {
-  #chains-panel, #players-panel { padding:6px 9px; }
+  #chains-panel, #players-panel, #log-panel { padding:6px 9px; }
   .panel h2 { top:-6px; padding:2px 0; }
+  .collapsible h2 { padding:0; }
+  .collapsible h2 button { padding:2px 0; }
   .chain-row { padding-block:2px; }
   .player-row { padding-block:4px; }
 }
@@ -1057,6 +1078,7 @@ button.hand-tile:disabled:not(.dead) { opacity:.86; cursor:default; }
   .cell.empty { font-size:10px; }
   .cell.empty.interactable { font-size:13px; }
   #board .cell-id { font-size:7px; }
+  #sidebar { display:contents; }
   #panel-tabs { grid-area:tabs; display:flex; gap:5px; }
   #panel-tabs button { flex:1; padding:4px; background:#113e39; color:#fff6da; border-color:#e3c88b55; }
   #panel-tabs button[aria-expanded="true"] { background:var(--gold); color:var(--fg); }

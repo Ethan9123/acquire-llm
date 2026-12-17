@@ -31,6 +31,7 @@ jobs:
           npm test
           npm run test:online
           node test_ui.js
+          node test_panel_layout.js
       - name: Build Worker and static assets
         run: npx --no-install wrangler versions upload --dry-run
 

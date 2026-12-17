@@ -1427,12 +1427,19 @@
     renderSetup();
   };
 
+  function expandPanel(button, expanded) {
+    button.setAttribute('aria-expanded', String(expanded));
+    $(button.getAttribute('aria-controls')).hidden = !expanded;
+  }
+
   function setPanel(id) {
     document.querySelectorAll('#panel-tabs button').forEach(function (tab) {
       var target = tab.getAttribute('aria-controls');
       var active = target === id;
       tab.setAttribute('aria-expanded', String(active));
       $(target).classList.toggle('expanded', active);
+      // 窗口变窄前，用户可能已在桌面收起该面板。
+      if (active) expandPanel($(target).querySelector('h2 button'), true);
     });
   }
 
@@ -1450,6 +1457,17 @@
   document.addEventListener('DOMContentLoaded', function () {
     var tg = $('theme-toggle');
     if (tg) tg.onclick = toggleTheme;
+    document.querySelectorAll('.collapsible h2 button').forEach(function (button) {
+      button.onclick = function () {
+        if ($('panel-tabs').offsetWidth) {
+          var tab = document.querySelector('#panel-tabs [aria-expanded="true"]');
+          setPanel(null);
+          if (tab) tab.focus();
+        } else {
+          expandPanel(button, button.getAttribute('aria-expanded') !== 'true');
+        }
+      };
+    });
     document.querySelectorAll('#panel-tabs button').forEach(function (tab) {
       tab.onclick = function () {
         setPanel(tab.getAttribute('aria-expanded') === 'true' ? null : tab.getAttribute('aria-controls'));
