@@ -165,7 +165,7 @@ button:active:not(:disabled) { transform:translateY(1px); }
 #layout { display:contents; }
 /* 侧栏独立分配高度，长记录只在面板内滚动。 */
 #sidebar { grid-area:info; display:flex; flex-direction:column; gap:12px; min-height:0; }
-#panel-tabs { display:none; }
+#panel-tabs, #sidebar-toggle { display:none; }
 #topbar {
   grid-area:top; display:flex; align-items:center; padding:9px 14px; gap:10px;
   color:#fff3d2; background:#092f2e; border:1px solid #dfbe7b80; border-radius:12px;
@@ -1029,6 +1029,17 @@ button.hand-tile:disabled:not(.dead) { opacity:.86; cursor:default; }
 
 /* 常见笔记本屏幕上同时显示七家公司 */
 @media (min-width:960px) and (min-height:621px) {
+  #sidebar-toggle { display:inline-flex; min-width:116px; white-space:nowrap; }
+  #sidebar-toggle[aria-expanded="false"] .arrow { transform-box:fill-box; transform-origin:center; transform:scaleX(-1); }
+  /* 只在桌面移除整列，窄屏仍可通过标签查看信息。 */
+  #app:has(#sidebar-toggle[aria-expanded="false"]) {
+    max-width:none;
+    grid-template-columns:minmax(0,1fr);
+    grid-template-areas:"top" "board" "dock";
+  }
+  #app:has(#sidebar-toggle[aria-expanded="false"]) #sidebar { display:none; }
+  #app:has(#sidebar-toggle[aria-expanded="false"]) .cell.empty { font-size:clamp(13px,1.8vh,16px); }
+  #app:has(#sidebar-toggle[aria-expanded="false"]) .cell.interactable { font-size:clamp(16px,2.2vh,20px); }
   #chains { gap:3px; }
   .chain-row { padding:clamp(2px, calc(3vh - 20px), 7px) 6px; gap:6px; }
   .chain-row:not(.unfounded) .chain-main { display:flex; }

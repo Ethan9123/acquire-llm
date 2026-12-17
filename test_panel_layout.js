@@ -12,6 +12,8 @@ async function checkLayout(browser, width, height, desktop) {
   await page.locator('[data-n="6"]').click();
   await page.locator('#btn-local').click();
   const board = page.locator('#board');
+  const toggle = page.locator('#sidebar-toggle');
+  assert.equal(await toggle.isVisible(), desktop);
   const start = await board.boundingBox();
   assert(start && start.height > 200);
   await page.evaluate(() => {
@@ -46,14 +48,34 @@ async function checkLayout(browser, width, height, desktop) {
     assert.deepEqual(await board.boundingBox(), start);
   }
   if (desktop) {
+    // 收起整栏后，记录更新和切换回合都不能重新挤占棋盘。
+    await page.locator('#players-panel h2 button').click();
+    await toggle.click();
+    await page.evaluate(() => AcquireUI.render());
+    assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+    assert(await page.locator('#sidebar').isHidden());
+    const wide = await board.boundingBox();
+    assert(wide.width > start.width && wide.height === start.height);
+    assert.equal(wide.width, width - 2 * wide.x, '右侧仍留有空白');
+    assert.equal((await page.locator('#bottom-bar').boundingBox()).width,
+      (await page.locator('#board-wrap').boundingBox()).width);
+    await toggle.press('Enter');
+    assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+    assert(await page.locator('#players').isHidden(), '应保留单独收起的面板');
+    assert(await page.locator('#chains').isVisible());
+    assert.deepEqual(await board.boundingBox(), start);
+    await toggle.click();
     await page.evaluate(() => {
       AcquireUI.game.currentPlayer = 0;
       AcquireUI.game.phase = 'buyStock';
       AcquireUI.render();
     });
     assert(await page.locator('#bottom-bar.buying').isVisible());
+    assert.deepEqual(await board.boundingBox(), wide);
+    await toggle.click();
     assert(await page.locator('#log-panel').isHidden());
     assert.deepEqual(await board.boundingBox(), start, '买股时棋盘位置变化');
+    console.log('收起侧栏前后棋盘宽度', start.width, wide.width);
   }
   console.log(width + 'x' + height, '棋盘高度', start.height, '面板折叠与长记录检查通过');
   await page.close();
@@ -63,6 +85,7 @@ async function checkLayout(browser, width, height, desktop) {
   const browser = await chromium.launch({ channel: 'chrome' });
   try {
     await checkLayout(browser, 1366, 768, true);
+    await checkLayout(browser, 1920, 1080, true);
     await checkLayout(browser, 1024, 640, true);
     await checkLayout(browser, 390, 844, false);
     await checkLayout(browser, 844, 390, false);

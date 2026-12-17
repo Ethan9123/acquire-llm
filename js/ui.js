@@ -1457,6 +1457,12 @@
   document.addEventListener('DOMContentLoaded', function () {
     var tg = $('theme-toggle');
     if (tg) tg.onclick = toggleTheme;
+    var sidebarToggle = $('sidebar-toggle');
+    sidebarToggle.onclick = function () {
+      var show = sidebarToggle.getAttribute('aria-expanded') === 'false';
+      sidebarToggle.setAttribute('aria-expanded', String(show));
+      sidebarToggle.querySelector('span').textContent = show ? '全部收起' : '展开信息栏';
+    };
     document.querySelectorAll('.collapsible h2 button').forEach(function (button) {
       button.onclick = function () {
         if ($('panel-tabs').offsetWidth) {
